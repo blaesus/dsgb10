@@ -6,6 +6,21 @@ the configuration [README](../README.md)'s Status section. What the service does
 [engine.md § As a service](engine.md#as-a-service-servicesh), and how development jobs borrow the ring
 in [engine.md § Borrowing the ring](engine.md#borrowing-the-ring).
 
+**Since 2026-10-26 17:09 production reads images** ([vision.md](vision.md)): DeepSeek-V4.1-Flash-1017 (dealignai's
+variant, `~/dsgb10/w1017u`, with `--vision ~/dsgb10/w1017u/vision.safetensors`), dsfront on mss1 (127.0.0.1:8888 and
+100.73.105.27:8888, `DSGB10_FRONT_HOST`). It runs from the worktree `~/dsgb10/prod-vision` at 1be0a48 (master's
+engine and scripts, the fleet file included, with the remote front end and the images; so also B3's code, at production's
+`--slots 1`), with `~/dsgb10/prod-vision/ds41f-4xgx10-switchless/engine/server/service.sh status | stop | restart`. The
+binaries, built from that commit: engine 1ada6605… and dsfront (aarch64, the admin client) bcad6256… in
+`~/dsgb10/visionbin`, dsfront (x86-64) b1a780e5… in mss1's `~/dsgb10/frontbin-vision`; read-only, `ENGINE_BUILT_FROM` in
+`visionbin`. Validated before the deploy: the 8 reference hashes, serve_test `--ced` 17 of 17, the tower against the
+reference on three images, `vision_e2e.py` 9 of 9; after it, on both addresses, models (image input listed), 401
+without the key, `vision_e2e.py` 9 of 9, an image streamed, and the 400s for a remote URL and audio. The previous
+production (`~/dsgb10/prod` at e98c3af, release candidate 5's binaries in `~/dsgb10/prodbin`, dsfront
+`~/dsgb10/frontbin-1017`) is untouched: to go back, `service.sh stop` from `prod-vision`, then `service.sh start` from
+`~/dsgb10/prod` with its settings (those below, without `--vision`; dsfront from `frontbin-1017`, as both must speak the
+same protocol version). The paragraphs below are the history up to then.
+
 **dsgb10 serves DeepSeek-V4.1-Flash (dealignai's variant, as in the [README](../README.md)) on rank 0:8888 since 2026-10-12 06:39** (M9, the owner's go-ahead), in
 place of the SGLang kit, which was stopped on 2026-10-11 at ~14:55 and is dormant (nothing removed). It
 runs from a pinned worktree, with
