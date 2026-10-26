@@ -41,7 +41,8 @@ struct HashMap {
 };
 
 // Row ids for positions [first, first + n) of a sequence whose raw token ids are tokens[0 ..
-// first + n). Only tokens[first - 3 ..] are read. `live` may be null; a position with live == 0
+// first + n). Only tokens[first - 3 ..] are read. `live` may be null; an id outside the token map (an image
+// position's) is dead as live == 0 makes it; a position with live == 0
 // (an image span; never for text) blocks look-back, as in the reference.
 // out: [n][kLayers][kCols], each id within its layer's table.
 void hash_positions(const HashMap& m, const int32_t* tokens, const uint8_t* live, int64_t first, int n,

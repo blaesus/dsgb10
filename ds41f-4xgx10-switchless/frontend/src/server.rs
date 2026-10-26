@@ -4,12 +4,17 @@
 //! hosted on a leading system message, effort tiers from chat_template_kwargs or reasoning_effort),
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
+//!
+//! Images (docs/vision.md): image_url / image / input_image parts, inline (data: URLs, base64), in user
+//! messages and tool results, when the engine has the vision tower; decoded and preprocessed here
+//! (image.rs), each sent to the engine with its span. Audio and video are refused.
 
 use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
+use crate::image::{Image, ImageCache};
+use crate::protocol::{DoneReason, Submit, FEAT_IMAGES, FLAG_KEEP, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -56,6 +61,7 @@ pub struct App {
     pub engine: EngineClient,
     pub gate: Arc<Gate>,
     sessions: Mutex<SessionTable>,
+    images: Arc<ImageCache>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
 }
@@ -64,7 +70,8 @@ impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
-        Arc::new(App { cfg, tok, engine, gate, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        let images = Arc::new(ImageCache::new(512 << 20));
+        Arc::new(App { cfg, tok, engine, gate, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), images, think_end_id, counter: AtomicU64::new(0) })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -103,11 +110,15 @@ impl App {
     }
 }
 
+/// A request body's limit: images come inline.
+const MAX_BODY: usize = 256 << 20;
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(app)
 }
 
@@ -181,10 +192,14 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let max_len = app.engine.info().map(|i| i.max_context);
+    let info = app.engine.info();
+    let max_len = info.as_ref().map(|i| i.max_context);
+    // image input while the engine is up and has the vision tower
+    let input = if info.is_some_and(|i| i.features & FEAT_IMAGES != 0) { json!(["text", "image"]) } else { json!(["text"]) };
     let body = json!({"object": "list", "data": [{
         "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len}]});
+        "root": app.cfg.model_name, "max_model_len": max_len,
+        "input_modalities": input, "architecture": {"input_modalities": input, "output_modalities": ["text"]}}]});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -206,6 +221,8 @@ pub struct Prepared {
     /// besides EOS, unless ignore_eos
     pub stop_ids: Vec<u32>,
     pub ignore_eos: bool,
+    /// the prompt's image records (encoding.rs extract_image), in the order of its placeholders
+    pub images: Vec<Value>,
 }
 
 fn num_f64(v: &Value) -> Option<f64> {
@@ -289,6 +306,34 @@ fn tool_call_json(enc: Encoding, index: Option<usize>, id_hex: String, name: &st
     call
 }
 
+/// Content parts for the encoder: input_image (the Responses API's) as image_url; audio and video
+/// refused; tool_result blocks' own parts likewise.
+fn convert_parts(parts: &[Value]) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        match p.get("type").and_then(Value::as_str) {
+            Some("video_url" | "video" | "input_video" | "input_audio" | "audio_url" | "audio") => {
+                return Err("audio and video input are not supported".into())
+            }
+            Some("input_image") => {
+                let url = match p.get("image_url") {
+                    Some(Value::String(u)) => u.clone(),
+                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                out.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
+            Some("tool_result") if p.get("content").is_some_and(Value::is_array) => {
+                let mut b = p.clone();
+                b["content"] = Value::Array(convert_parts(p["content"].as_array().unwrap())?);
+                out.push(b);
+            }
+            _ => out.push(p.clone()),
+        }
+    }
+    Ok(out)
+}
+
 /// Messages for the encoder: OpenAI fields only, developer → system, null content → "".
 fn convert_messages(msgs: &[Value]) -> Result<Vec<Value>, String> {
     let mut out = Vec::with_capacity(msgs.len());
@@ -304,17 +349,7 @@ fn convert_messages(msgs: &[Value]) -> Result<Vec<Value>, String> {
         n.insert("role".into(), json!(role));
         let content = match o.get("content") {
             None | Some(Value::Null) => json!(""),
-            Some(Value::Array(parts)) => {
-                for p in parts {
-                    match p.get("type").and_then(Value::as_str) {
-                        Some("image_url" | "image" | "input_image" | "video_url" | "input_audio" | "audio_url") => {
-                            return Err("image, audio and video input are not supported".into())
-                        }
-                        _ => {}
-                    }
-                }
-                Value::Array(parts.clone())
-            }
+            Some(Value::Array(parts)) => Value::Array(convert_parts(parts)?),
             Some(c) => c.clone(),
         };
         n.insert("content".into(), content);
@@ -386,7 +421,10 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, _) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    for rec in &images {
+        crate::image::check_inline(rec)?;
+    }
 
     // sampling and limits
     let max_tokens = match r.get("max_completion_tokens").filter(|v| !v.is_null()).or(r.get("max_tokens").filter(|v| !v.is_null())) {
@@ -435,6 +473,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         stops,
         stop_ids,
         ignore_eos,
+        images,
     })
 }
 
@@ -482,6 +521,8 @@ struct Gen {
     session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
+    /// its images' keys, in order (the session keeps them)
+    keys: Vec<u64>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -578,7 +619,7 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                    self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.keys, &self.ids, &self.app.tok);
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
@@ -630,25 +671,32 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.keys, &self.ids, &self.app.tok);
         }
     }
 }
 
 async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
+    let invalid = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    if !p.images.is_empty() && info.features & FEAT_IMAGES == 0 {
+        return Err(invalid("image input is not supported: the engine runs without the vision tower".into()));
+    }
+    let images: Vec<Arc<Image>> = app.images.load_all(&p.images).await.map_err(invalid)?;
     let (plan, released) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let images = images.clone();
         tokio::task::spawn_blocking(move || {
             let mut t = app2.sessions.lock().unwrap();
-            t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+            t.plan(&text, &images, &app2.tok, app2.cfg.tokenize_threads)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?
     };
     for s in released {
         app.engine.release(s);
@@ -681,8 +729,10 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
+        images: plan.images.clone(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let keys = images.iter().map(|i| i.key).collect();
+    let (req_id, rx) = match app.engine.submit(submit, images) {
         Ok(x) => x,
         Err(e) => {
             app.sessions.lock().unwrap().abandon(plan.session_id);
@@ -690,7 +740,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         }
     };
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
-    eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
+    let imgs = if plan.images.is_empty() {
+        String::new()
+    } else {
+        let n: usize = plan.images.iter().map(|r| crate::image::span(r.width, r.height)).sum();
+        format!("; {} images, {n} positions", plan.images.len())
+    };
+    eprintln!("req {req_id} plan: {}{imgs}", plan.describe(p.prompt.len()));
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -698,6 +754,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
+        keys,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),

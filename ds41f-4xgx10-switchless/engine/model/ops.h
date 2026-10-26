@@ -147,7 +147,11 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
             int max_rows = kMaxRows);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
+// (An image position's id reads row 0; embed_images then writes its row.)
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);
+// x [R][4][5120]: row r := rows[src[r]] in every copy where src[r] >= 0 (an image position's embedding from its
+// span, Model::vision_span); the others are left as they are.
+void embed_images(const bf16* rows, const int* src, int R, bf16* x, cudaStream_t s);
 
 // The attention input projections' all-gather. Each rank's block (bytes_per_rank) is
 // [qa R x 320 bf16 | kv R x 128 bf16 | ckv R x 128 f32 | csc R x 128 f32]; ncomp = 0 (no compressor),
@@ -167,7 +171,8 @@ void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, u
 // kv [R][6400] from wkv; w [4][5120] = q_weight * k_weight (fp32).
 void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s);
 // y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
-void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
+// tok (optional): the rows' ids; an image position's gate is 0 (its stream stays as it was)
+void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s, const int* tok = nullptr);
 
 // ---- collectives fused with their neighbours (fused.cu) ----
 // Each is a PDL launch: it waits (griddepcontrol.wait) for the kernel before it, posts its

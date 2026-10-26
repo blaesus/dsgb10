@@ -137,6 +137,11 @@ uint64_t run_rows(model::Model& m, const Cmd& c) {
   return n;
 }
 
+void run_vision(model::Model& m, const Cmd& c, const uint8_t* rgb) {
+  m.vision_span(c.limit, c.pos0, c.rows, c.n, rgb);
+  m.drain();
+}
+
 void SpecRate::add(const Cmd& c, int emitted, int rows) {
   constexpr double a = 1.0 / 16;
   if (c.spec_gate != model::ops::kGateThresh) {
@@ -758,6 +763,10 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdRows) {
       wd.started = now_s();
       m.wait(run_rows(m, c));
+      wd.started = 0;
+    } else if (c.op == kCmdVision) {
+      wd.started = now_s();
+      run_vision(m, c, nullptr);
       wd.started = 0;
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);

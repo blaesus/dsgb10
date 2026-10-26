@@ -31,6 +31,7 @@
 #include "kernels/prefill_attn.h"
 #include "model/nvtx.h"
 #include "model/state.h"
+#include "model/vision.h"
 
 namespace model {
 
@@ -105,6 +106,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_cs, cudaEventDisableTiming));
   }
   p.tok_h = halloc<int32_t>(M);
+  p.src = dalloc<int>(Q);
+  p.src_h = halloc<int32_t>(Q);
+  p.rtok = dalloc<int>(kReplay);
+  p.rtok_h = halloc<int32_t>(kReplay);
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
@@ -256,7 +261,7 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   for (int r = 0; r < kRanks; ++r)
     ops::engram_partial(p.x, p.e_kv + (size_t)r * p.Q * kEngramN, w.e_w, r, n, p.e_part + (size_t)r * n * kEngramPartBytes,
                         st);
-  ops::engram_combine(p.x, p.e_part, n, p.x, st);
+  ops::engram_combine(p.x, p.e_part, n, p.x, st, p.img ? p.tok + p.r0 : nullptr);
   (void)M;
 }
 
@@ -445,8 +450,10 @@ void Model::Impl::ffn_p(int L, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
+    // an image position selects with the image bias (model.py Gate's bias_vl)
+    const bool vl = p.img && w.gate_bias_vl;
     dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
-                     kRouteScale, st);
+                     kRouteScale, st, vl ? w.gate_bias_vl : nullptr, vl ? p.vtok + r0 : nullptr);
   }
   // every row's act_quant and routes for the MoE
   const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
@@ -552,6 +559,13 @@ void Model::Impl::ced_replay(int P, const std::vector<std::pair<int, uint8_t*>>&
   for (int q = s; q < P; ++q)
     if (p.ced_pos[q % kReplay] != q) die("model: CED replay of [%d, %d) without the encoder's position %d", s, P, q);
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  // the replay's ids, for the routers (its rows' embeddings are the encoder's, kept)
+  p.img = std::any_of(hist.begin() + s, hist.begin() + P, is_image_id);
+  if (p.img) {
+    std::copy(hist.begin() + s, hist.begin() + P, p.rtok_h);
+    CUDA_CHECK(cudaMemcpyAsync(p.rtok, p.rtok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+  }
+  p.vtok = p.rtok;
   comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
   for (int i = 0; i < p.n;) {  // runs of consecutive slots from one rank
     const int slot = (s + p.r0 + i) % kReplay, src = p.ced_src[slot];
@@ -605,6 +619,19 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
   ops::iota(p.pos, a, M, st);
   if (p.n > 0) ops::embed(embed, p.tok + p.r0, p.n, p.x, p.pm, st);
+  // image positions: their rows from the spans (Model::vision_span), the routers' second bias, no Engram
+  p.img = std::any_of(hist.begin() + a, hist.begin() + a + M, is_image_id);
+  p.vtok = p.tok;
+  if (p.img) {
+    if (!vis) die("model: prefill [%d, %d) holds image positions, and there is no vision tower", a, a + M);
+    for (int i = 0; i < p.n; ++i) {
+      const int pos = a + p.r0 + i;
+      p.src_h[i] = is_image_id(hist[pos]) ? vis->row_of(pos) : -1;
+      if (is_image_id(hist[pos]) && p.src_h[i] < 0) die("model: image position %d has no span", pos);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(p.src, p.src_h, (size_t)std::max(p.n, 1) * 4, cudaMemcpyHostToDevice, st));
+    ops::embed_images(vis->pool, p.src, p.n, p.x, st);
+  }
   if (ced && a != p.ced_end) std::fill(p.ced_pos, p.ced_pos + kReplay, -1);  // a new run of positions
   p.ced_end = ced ? a + M : -1;
 #ifdef DSGB10_NVTX

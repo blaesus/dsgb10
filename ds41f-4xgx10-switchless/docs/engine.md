@@ -107,6 +107,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | spec step graph | 0.24 GiB | one for every context (index_dense reads the scan's length from the positions), captured at startup: its conditional bodies (8 row counts) live in device memory. It was one per 4096-position context bucket, ~210 MiB each: 3.33 GiB at 65536, about 13 GiB at 262144 |
 | session store | 12 GiB | serve: one pool reserved at startup, the same size on every rank (`--session-gib`, [Serving](#serving)) |
 | the store's disk tier | 528 MiB | serve: pinned host memory, 512 MiB of staging for spills in flight and two 8 MiB read buffers |
+| the vision tower | about 0.53 GB | with `--vision` ([vision.md](vision.md)): the rank's share of the ViT and the aligner, buffers for the largest image, and the span pool (2 x 1024 + `--prefill-rows` rows of 5120); plus up to `--image-cache-mib` (512) of the images' pixels on rank 0, host memory |
 
 Each process holds 71.1 GiB of GPU memory once its graphs exist (`nvidia-smi`: 72,830 MiB). Context
 costs little memory: about 890 B per position for all 40 layers, since the four compressed caches
@@ -456,7 +457,9 @@ SUBMIT, CANCEL, RELEASE in; HELLO, TOKENS, DONE out. A reader thread takes frame
 connection replaces the old one, whose requests then count as cancelled), a writer thread sends them,
 so the engine never blocks on the socket; both run on CPU 12. One thread runs the requests: a new one is
 prefilled while the others pause, and up to `--slots` of them decode together, taking turns when there
-are more ([Scheduling](#scheduling-time-slicing-and-batching)).
+are more ([Scheduling](#scheduling-time-slicing-and-batching)). With `--vision FILE` it takes images
+(protocol version 2, [vision.md](vision.md)): the spans of a prefill chunk's images are computed before it,
+on every rank.
 
 Prefill chunks are 8192 rows with CED (`--prefill-rows`; 4096 with `--exact`): 13 % less time per
 token than 4096, at 0.85 s per chunk. A new request's prefill runs whole while the requests decoding

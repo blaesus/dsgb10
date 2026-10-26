@@ -4,7 +4,10 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub const VERSION: u32 = 1;
+/// Version 2 adds images (IMAGE, the SUBMIT's image refs, DONE's NeedImages, the engine HELLO's features);
+/// this front-end takes an engine of version 1 (no images) or 2.
+pub const VERSION: u32 = 2;
+pub const MIN_VERSION: u32 = 1;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Larger frames are a protocol error (a 1M-token prompt is 4 MB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -13,6 +16,7 @@ pub const T_HELLO: u16 = 0x01;
 pub const T_SUBMIT: u16 = 0x02;
 pub const T_CANCEL: u16 = 0x03;
 pub const T_RELEASE: u16 = 0x04;
+pub const T_IMAGE: u16 = 0x05;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
@@ -20,6 +24,11 @@ pub const T_DONE: u16 = 0x83;
 pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_LOGPROBS: u32 = 4;
+
+/// HelloEngine features: the engine has the vision tower.
+pub const FEAT_IMAGES: u32 = 1;
+/// Ids at or above this are an image span's positions (docs/vision.md).
+pub const IMAGE_ID_BASE: u32 = 0x4000_0000;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -31,6 +40,8 @@ pub enum DoneReason {
     Cancelled = 2,
     Context = 3,
     Error = 4,
+    /// The engine lacks the pixels of an image the request needs, from cached_tokens on; it did nothing.
+    NeedImages = 5,
 }
 
 impl DoneReason {
@@ -40,6 +51,7 @@ impl DoneReason {
             1 => DoneReason::Length,
             2 => DoneReason::Cancelled,
             3 => DoneReason::Context,
+            5 => DoneReason::NeedImages,
             _ => DoneReason::Error,
         }
     }
@@ -60,6 +72,17 @@ pub struct Submit {
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
     pub prompt: Vec<u32>,
+    /// version 2: the prompt's images, ascending
+    pub images: Vec<ImageRef>,
+}
+
+/// An image in a SUBMIT: its span, positions [start, start + span(width, height)).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageRef {
+    pub key: u64,
+    pub start: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +93,8 @@ pub struct HelloEngine {
     pub eos_id: u32,
     pub max_sessions: u32,
     pub name: String,
+    /// version 2: FEAT_IMAGES (version 1: 0)
+    pub features: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +126,8 @@ pub enum Frame {
     Submit(Submit),
     Cancel { req_id: u64 },
     Release { session_id: u64 },
+    /// version 2: an image's pixels, `height` rows of `width` RGB bytes
+    Image { key: u64, width: u32, height: u32, rgb: std::sync::Arc<Vec<u8>> },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
@@ -157,8 +184,11 @@ impl Frame {
                 w.u64(s.req_id).u64(s.session_id).u64(s.base_session_id).u64(s.seed);
                 w.f32(s.temperature).f32(s.top_p).u32(s.top_k).u32(s.max_new_tokens);
                 w.u32(s.flags).u32(s.n_top_logprobs).u32(s.prefix_hint);
-                w.u32(s.stop_ids.len() as u32).u32(s.prompt.len() as u32).u32(0);
+                w.u32(s.stop_ids.len() as u32).u32(s.prompt.len() as u32).u32(s.images.len() as u32);
                 w.u32s(&s.stop_ids).u32s(&s.prompt);
+                for i in &s.images {
+                    w.u64(i.key).u32(i.start).u32(i.width).u32(i.height).u32(0);
+                }
                 w.finish()
             }
             Frame::Cancel { req_id } => {
@@ -171,11 +201,20 @@ impl Frame {
                 w.u64(*session_id);
                 w.finish()
             }
+            Frame::Image { key, width, height, rgb } => {
+                let mut w = W::new(T_IMAGE);
+                w.u64(*key).u32(*width).u32(*height);
+                w.0.extend_from_slice(rgb);
+                w.finish()
+            }
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
                 w.u32(h.name.len() as u32);
                 w.0.extend_from_slice(h.name.as_bytes());
+                if h.version >= 2 {
+                    w.u32(h.features);
+                }
                 w.finish()
             }
             Frame::Tokens(t) => {
@@ -228,9 +267,15 @@ impl Frame {
                 let prefix_hint = r.u32()?;
                 let n_stop = r.u32()? as usize;
                 let n_prompt = r.u32()? as usize;
-                r.u32()?;
+                let n_images = r.u32()? as usize;
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
+                let mut images = Vec::new();
+                for _ in 0..n_images {
+                    let (key, start, width, height) = (r.u64()?, r.u32()?, r.u32()?, r.u32()?);
+                    r.u32()?;
+                    images.push(ImageRef { key, start, width, height });
+                }
                 Frame::Submit(Submit {
                     req_id,
                     session_id,
@@ -245,10 +290,16 @@ impl Frame {
                     prefix_hint,
                     stop_ids,
                     prompt,
+                    images,
                 })
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
+            T_IMAGE => {
+                let (key, width, height) = (r.u64()?, r.u32()?, r.u32()?);
+                let n = (width as usize).checked_mul(height as usize).and_then(|x| x.checked_mul(3)).ok_or("bad image size")?;
+                Frame::Image { key, width, height, rgb: std::sync::Arc::new(r.bytes(n)?.to_vec()) }
+            }
             T_HELLO_ENGINE => {
                 let version = r.u32()?;
                 let max_context = r.u32()?;
@@ -257,7 +308,8 @@ impl Frame {
                 let max_sessions = r.u32()?;
                 let n = r.u32()? as usize;
                 let name = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name })
+                let features = if version >= 2 { r.u32()? } else { 0 };
+                Frame::HelloEngine(HelloEngine { version, max_context, vocab_size, eos_id, max_sessions, name, features })
             }
             T_TOKENS => {
                 let req_id = r.u64()?;
@@ -363,11 +415,27 @@ mod tests {
             prefix_hint: 5,
             stop_ids: vec![1],
             prompt: vec![0, 10, 20],
+            images: vec![],
         };
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(b.len(), 8 + 72 + 4 + 12); // header, SubmitHeader, stop id, prompt
         assert_eq!(u32::from_le_bytes(b[8 + 64..8 + 68].try_into().unwrap()), 3); // n_prompt at offset 64
-        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s));
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
+        let mut s2 = s;
+        s2.images = vec![ImageRef { key: 0x1234_5678_9abc_def0, start: 1, width: 28, height: 14 }];
+        let b = Frame::Submit(s2.clone()).encode();
+        assert_eq!(b.len(), 8 + 72 + 4 + 12 + 24); // and an ImageRef
+        assert_eq!(u32::from_le_bytes(b[8 + 68..8 + 72].try_into().unwrap()), 1); // n_images at offset 68
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s2));
+        let im = Frame::Image { key: 5, width: 2, height: 1, rgb: std::sync::Arc::new(vec![1, 2, 3, 4, 5, 6]) };
+        let b = im.encode();
+        assert_eq!(b.len(), 8 + 16 + 6);
+        assert_eq!(Frame::decode(T_IMAGE, &b[8..], |_| 0).unwrap(), im);
+        for version in [1, 2] {
+            let h = HelloEngine { version, max_context: 9, vocab_size: 8, eos_id: 1, max_sessions: 2, name: "x".into(), features: version - 1 };
+            let b = Frame::HelloEngine(h.clone()).encode();
+            assert_eq!(Frame::decode(T_HELLO_ENGINE, &b[8..], |_| 0).unwrap(), Frame::HelloEngine(h));
+        }
         let d = Done {
             req_id: 1,
             reason: DoneReason::Length,

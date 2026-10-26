@@ -7,7 +7,9 @@
 
 Covers the OpenAI surface pi uses: models, auth, streaming and not, reasoning_content, tool calls
 and a tool-result turn (with prefix reuse reported in cached_tokens), usage, stop strings,
-max_tokens, the loop guard, bad requests, a client that disconnects, and concurrent requests.
+max_tokens, the loop guard, bad requests, a client that disconnects, concurrent requests, and images
+(inline PNGs in user messages and tool results, their prefix reuse, refusals; run it once more against
+`mock-engine --forget-images` for dsfront's resend when the engine lacks an image).
 """
 import http.client
 import json
@@ -15,6 +17,9 @@ import sys
 import threading
 import time
 import urllib.parse
+import base64
+import struct
+import zlib
 
 BASE = urllib.parse.urlparse(sys.argv[1])
 KEY = open(sys.argv[2]).read().strip()
@@ -99,6 +104,53 @@ TOOLS = [{"type": "function", "function": {"name": "read", "description": "Read 
 SYSTEM = {"role": "system", "content": "You are a coding agent. " + "Be careful. " * 50}
 
 
+def png(w, h, rgb):
+    """A w x h PNG of one colour, as a data: URL."""
+    row = b"\x00" + bytes(rgb) * w
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    b = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(row * h)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(b).decode()
+
+
+def image_checks():
+    s, b = request("GET", "/v1/models")
+    check(s == 200 and "image" in b["data"][0].get("input_modalities", []), "models says it takes images")
+    red, green, blue = png(64, 64, (255, 0, 0)), png(1920, 1080, (0, 200, 0)), png(64, 64, (0, 0, 255))
+    part = lambda u: {"type": "image_url", "image_url": {"url": u}}
+    turn1 = [SYSTEM, {"role": "user", "content": [part(red), {"type": "text", "text": "what colour is this image?"}]}]
+    s, b = request("POST", "/v1/chat/completions", {"messages": turn1})
+    c = b["choices"][0]["message"]["content"] if s == 200 else str(b)
+    check(s == 200 and c.startswith("[1 images: 546x546 at "), f"an inline PNG in a user message ({c[:60]})")
+    p1 = b["usage"]["prompt_tokens"] if s == 200 else 0
+    turn2 = turn1 + [{"role": "assistant", "content": c}, {"role": "user", "content": [part(green), {"type": "text", "text": "and this one?"}]}]
+    s, b = request("POST", "/v1/chat/completions", {"messages": turn2})
+    c2 = b["choices"][0]["message"]["content"] if s == 200 else str(b)
+    check(s == 200 and c2.startswith("[2 images: 546x546 at ") and "1708x966" in c2, f"a second turn with another image ({c2[:80]})")
+    check(s == 200 and b["usage"]["prompt_tokens_details"]["cached_tokens"] >= p1, "the second turn reuses the first, its image included")
+    s, b = request("POST", "/v1/chat/completions", {"messages": [SYSTEM, {"role": "user", "content": [part(blue), {"type": "text", "text": "what colour is this image?"}]}]})
+    check(s == 200 and b["usage"]["prompt_tokens_details"]["cached_tokens"] < p1 - 184, "the same text with another image reuses only what comes before it")
+    # computer use: a screenshot in a tool result
+    msgs = [SYSTEM, {"role": "user", "content": 'Take a screenshot. MOCK_TOOL read {"path": "screen"}'}]
+    s, b = request("POST", "/v1/chat/completions", {"messages": msgs, "tools": TOOLS})
+    call = (b["choices"][0]["message"].get("tool_calls") or [{}])[0] if s == 200 else {}
+    msgs += [b["choices"][0]["message"], {"role": "tool", "tool_call_id": call.get("id", "x"),
+             "content": [{"type": "text", "text": "the screen:"}, part(green)]}]
+    s, b = request("POST", "/v1/chat/completions", {"messages": msgs, "tools": TOOLS})
+    c = b["choices"][0]["message"]["content"] if s == 200 else str(b)
+    check(s == 200 and c.startswith("[1 images: 1708x966 at ") and "the screen:" in c, f"an image in a tool result ({c[:70]})")
+    s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": [
+        {"type": "input_image", "image_url": red}, {"type": "text", "text": "hi"}]}]})
+    check(s == 200 and b["choices"][0]["message"]["content"].startswith("[1 images"), "an input_image part")
+    for what, p, want in [("a remote image URL", part("https://example.com/a.png"), "data: URL"),
+                          ("bad base64", part("data:image/png;base64,!!!"), "base64"),
+                          ("not an image", part("data:image/png;base64," + base64.b64encode(b"hello").decode()), "decode"),
+                          ("video", {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}, "video")]:
+        s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": [p, {"type": "text", "text": "x"}]}]})
+        msg = b.get("error", {}).get("message", "") if isinstance(b, dict) else ""
+        check(s == 400 and want in msg, f"400 for {what} ({msg[:70]})")
+
+
 def main():
     s, b = request("GET", "/v1/models")
     check(s == 200 and b["data"][0]["id"], "models lists the served model")
@@ -150,7 +202,7 @@ def main():
     check(b["choices"][0]["finish_reason"] == "stop" and n < 400, f"loop guard stops a repeating output ({n} tokens, {time.time() - t0:.1f} s)")
 
     # bad requests
-    for what, body in [("invalid JSON", b"{"), ("image input", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
+    for what, body in [("invalid JSON", b"{"), ("audio input", {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "x"}}]}]}),
                        ("n = 2", {"messages": [{"role": "user", "content": "x"}], "n": 2}), ("no messages", {"messages": []}),
                        ("unknown role", {"messages": [{"role": "robot", "content": "x"}]})]:
         s, b = request("POST", "/v1/chat/completions", body)
@@ -194,6 +246,8 @@ def main():
     [t.start() for t in th]
     [t.join() for t in th]
     check(all(r and r["finish"] == "stop" and r["content"].count("word") == 100 for r in results), f"8 concurrent streams ({time.time() - t0:.1f} s)")
+
+    image_checks()
 
     print(f"{len(FAILS)} failures")
     sys.exit(1 if FAILS else 0)

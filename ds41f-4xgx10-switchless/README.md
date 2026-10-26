@@ -16,6 +16,8 @@ update with the same architecture, config, tokenizer and tensors and new values 
 included. Its rank files and Engram shards are cut with the same tools, and dsfront follows its chat encoding with
 `--encoding 1017` ([engine § The front-end against its references](docs/engine.md#the-front-end-against-its-references-2026-10-11)).
 The served name is unchanged.
+Since 2026-10-26 it also reads images (1017's vision tower, run on the ring; inline images in user messages and tool
+results through dsfront): [docs/vision.md](docs/vision.md).
 Since 2026-10-13 the figures to publish are measured on deepseek-ai's official checkpoint,
 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) at `fb2764a5`: "Where it stands"
 below, with the SGLang kit measured on the same checkpoint the same day, and the reference hashes

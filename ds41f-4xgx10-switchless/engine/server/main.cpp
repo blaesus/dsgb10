@@ -2,7 +2,7 @@
 // rank 0 decides and sends commands, ranks 1-3 follow (docs/engine.md). In decode every rank drives
 // itself from the tokens each step's sampling hands to all of them.
 //
-//   dsgb10_rank [--fleet FILE] [--rank R] --mode prefill|tf|generate|bench|decode|batch [options]
+//   dsgb10_rank [--fleet FILE] [--rank R] --mode prefill|tf|generate|bench|decode|batch|vision [options]
 //     --fleet FILE: the fleet file (fleet/homelab.conf; default: fleet.conf beside this executable, where
 //                run4.sh and service.sh install theirs): the ring's devices and addresses, this box's
 //                rank by its hostname unless --rank, and this rank's files: --weights, --hashmap,
@@ -55,7 +55,12 @@
 //                together, a row each per step (one alone: with drafts). --slice N: a request that
 //                comes while others decode pauses them and is prefilled; while more requests decode
 //                than there are slots, they take turns of N tokens (default 64; 0: no turns, and a
-//                request that would need the slot of another in flight waits for one to free)
+//                request that would need the slot of another in flight waits for one to free).
+//                --vision FILE: the vision tower (weights/vision_cut.py's file; a path flag like
+//                --weights), and image input (docs/vision.md); --image-cache-mib N: the images' pixels
+//                kept for the requests to come (default 512)
+//   vision     the vision tower alone against tools/vision_golden.py's span of an image (--vision FILE
+//                --golden DIR; vision_check below)
 //   generate --loop: the generation runs through the decode loop (same tokens as without)
 //   --spec: DSpark drafts (mtp.* loaded) in the decode loop (decode, generate --loop; serve runs them
 //     unless --no-spec: they change the speed, never the tokens), at most
@@ -129,6 +134,7 @@
 #include "server/cmd.h"
 #include "server/golden.h"
 #include "server/serve.h"
+#include "model/vision.h"
 #include "weights/loader.h"
 
 namespace {
@@ -261,7 +267,7 @@ struct Args {
   int rank = -1;
   std::string mode = "prefill";
   std::string golden = "/data/dsgb10/golden/prose";
-  std::string weights, hashmap, shard[2];
+  std::string weights, hashmap, shard[2], vision;
   bool inject = false, inject_sub = false, no_engram = false, quiet = false, graphs = true, per_position = false;
   bool profile = false;  // decode: the decode loop is nsys's capture range (--capture-range=cudaProfilerApi)
   bool loop = false, big = false, ced = false, exact = false, graph_sweep = false;
@@ -280,7 +286,7 @@ struct Args {
   int tree_sib = 0;
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
-  int step_timeout_s = 120, engram_cache_mib = 4096;
+  int step_timeout_s = 120, engram_cache_mib = 4096, image_cache_mib = 512;
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
@@ -345,6 +351,8 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--vision") a.vision = val();
+    else if (s == "--image-cache-mib") a.image_cache_mib = std::atoi(val().c_str());
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -465,6 +473,8 @@ Args parse(int argc, char** argv) {
     path(a.shard[1], dir.empty() ? "" : dir + "/engram-l14-r" + r + "of4.bin", "ENGRAM", "--shard14");
   }
   if (a.mode == "serve") path(a.disk_dir, me.spill, "SPILL", "--disk-dir");
+  if (!a.vision.empty()) path(a.vision, a.vision, "VISION", "--vision");
+  if (a.image_cache_mib < 1) die("--image-cache-mib must be >= 1");
   a.engram_read_batch = me.engram_read_batch;
   // steps of one session hold at most kMaxSessRows rows (config.h); a step of up to kMaxRows takes several sessions
   if (a.chunk < 1 || a.chunk > model::kMaxSessRows || a.k < 1 || a.k > model::kMaxSessRows)
@@ -524,6 +534,7 @@ uint64_t run_id(const Args& a) {
   };
   file(a.weights);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
+  if (!a.vision.empty()) file(a.vision);  // kept sessions' image positions are its spans
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
   return keepfile::fnv(o, sizeof o, h);
@@ -549,6 +560,71 @@ size_t resident() {
   if (std::fscanf(f, "%zu %zu", &pages, &rss) != 2) rss = 0;
   std::fclose(f);
   return rss * (size_t)sysconf(_SC_PAGESIZE);
+}
+
+// --mode vision --vision FILE --golden DIR: the vision tower alone (no other weights) computes the span of
+// DIR/image.bin (u32 width, u32 height, then the RGB rows: the preprocessed image) on every rank, and rank 0
+// compares it with DIR/span.f32 ([span][5120], the reference's: tools/vision_golden.py), row by row; then the
+// time of a span. 0: every row's cosine at least 0.999 (bf16 against the reference's own bf16 run).
+int vision_check(const Args& a, model::Model& m, comm::Ring& ring) {
+  if (a.vision.empty()) die("--mode vision needs --vision");
+  m.bind_channel(ring);
+  m.bind_vision(a.vision);
+  uint32_t wh[2] = {0, 0};
+  std::vector<uint8_t> rgb;
+  if (a.rank == 0) {
+    FILE* f = std::fopen((a.golden + "/image.bin").c_str(), "rb");
+    if (!f || std::fread(wh, 4, 2, f) != 2) die("vision: %s/image.bin", a.golden.c_str());
+    rgb.resize((size_t)wh[0] * wh[1] * 3);
+    if (std::fread(rgb.data(), 1, rgb.size(), f) != rgb.size()) die("vision: %s/image.bin is short", a.golden.c_str());
+    std::fclose(f);
+  }
+  uint32_t all[4][2];
+  ring.allgather_host(wh, all, sizeof wh);
+  const int w = (int)all[0][0], h = (int)all[0][1];
+  model::detail::ImgGeom g;
+  if (!model::detail::ImgGeom::of(w, h, g)) die("vision: an image of %d x %d", w, h);
+  double t = now_s();
+  m.vision_span(INT32_MAX, 0, w, h, rgb.data());
+  std::vector<uint16_t> got((size_t)g.span * model::kDim);
+  m.vision_read(0, g.span, got.data());
+  const double first = now_s() - t;
+  t = now_s();
+  for (int i = 0; i < 3; ++i) m.vision_span(INT32_MAX, 0, w, h, rgb.data());
+  std::vector<uint16_t> again(got.size());
+  m.vision_read(0, g.span, again.data());
+  const double each = (now_s() - t) / 3;
+  if (a.rank != 0) return 0;
+  std::vector<float> want(got.size());
+  FILE* f = std::fopen((a.golden + "/span.f32").c_str(), "rb");
+  if (!f || std::fread(want.data(), 4, want.size(), f) != want.size()) die("vision: %s/span.f32: not %d rows", a.golden.c_str(), g.span);
+  std::fclose(f);
+  auto bf = [](uint16_t x) {
+    const uint32_t u = (uint32_t)x << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+  double cmin = 2, csum = 0, emax = 0, num = 0, den = 0;
+  int worst = 0;
+  for (int r = 0; r < g.span; ++r) {
+    double dot = 0, n1 = 0, n2 = 0;
+    for (int c = 0; c < model::kDim; ++c) {
+      const double x = bf(got[(size_t)r * model::kDim + c]), y = want[(size_t)r * model::kDim + c];
+      dot += x * y, n1 += x * x, n2 += y * y;
+      emax = std::max(emax, std::fabs(x - y));
+      num += (x - y) * (x - y), den += y * y;
+    }
+    const double cs = dot / std::sqrt(std::max(n1 * n2, 1e-30));
+    if (cs < cmin) cmin = cs, worst = r;
+    csum += cs;
+  }
+  const bool same = got == again;
+  std::printf("vision: %d x %d pixels, %d x %d patches, span %d: cosine min %.6f (row %d) mean %.6f, max |diff| %.4f, "
+              "relative L2 %.5f; repeat %s; %.1f ms a span (first %.1f ms)\n",
+              w, h, g.vh, g.vw, g.span, cmin, worst, csum / g.span, emax, std::sqrt(num / std::max(den, 1e-30)),
+              same ? "bit-identical" : "DIFFERS", 1e3 * each, 1e3 * first);
+  return cmin >= 0.999 && same ? 0 : 1;
 }
 
 void mem_report(int rank, const char* when) {
@@ -599,6 +675,7 @@ int main(int argc, char** argv) {
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
+  if (a.mode == "vision") return vision_check(a, m, ring);
   // 3. weights (the DSpark blocks with --spec)
   dsw::WeightFile wf(a.weights, a.rank, comm::kRanks);  // refuses another rank's file
   dsw::LoadOptions lo;
@@ -622,6 +699,12 @@ int main(int argc, char** argv) {
     const size_t hb = m.code_head(&raw);
     std::printf("rank %d: the head coded in %.2f s: %.1f MB in place of %.1f (%d tiles raw)\n", a.rank, now_s() - t1,
                 hb / 1e6, (double)model::kVocabPart * model::kDim * 2 / 1e6, raw);
+  }
+  if (!a.vision.empty()) {
+    const double t1 = now_s();
+    m.bind_vision(a.vision);
+    std::printf("rank %d: the vision tower in %.2f s: %.0f MB of device memory\n", a.rank, now_s() - t1,
+                m.vision_bytes() / 1e6);
   }
   // 4. Engram
   std::unique_ptr<engram::HashMap> emap;
@@ -754,6 +837,7 @@ int main(int argc, char** argv) {
     std::copy(a.spec_cost, a.spec_cost + 3, so.spec_cost);
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
+    so.image_cache_bytes = (size_t)a.image_cache_mib << 20;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");

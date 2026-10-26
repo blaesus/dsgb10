@@ -45,6 +45,16 @@
 // indexes its file (state.cu); this server writes their histories beside it (keep). The next start
 // whose store reused those files reads them back in (load_kept), and the front-end's session ids find
 // their sessions as before the stop.
+//
+// Images (docs/vision.md, protocol version 2). The front-end sends an image's pixels once (IMAGE), which the
+// reader keeps by key in a cache of ServeOptions::image_cache_bytes, least recently used out first; a SUBMIT
+// names its images (ImageRef), each taken from the cache as it arrives (the request holds its pixels from then
+// on). An image's span carries ids from the front-end's hash of its pixels, so the common prefixes tell images
+// apart and a restart point never lands past an image that changed. A run needs the pixels of the images whose
+// spans end after its restart point q: without them a request's first run answers kNeedImages (cached_tokens =
+// q) and nothing else happens; the front-end sends them and the request again. Before each prefill chunk the
+// spans it touches are computed on every rank (kCmdVision, Model::vision_span), and a run with an image position
+// in it goes through prefill chunks only.
 #include "server/serve.h"
 
 #include <poll.h>
@@ -62,6 +72,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -76,6 +87,7 @@
 #include "model/nvtx.h"
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
+#include "model/vision.h"
 
 namespace srv {
 namespace {
@@ -130,10 +142,26 @@ struct Conn {
 };
 using ConnP = std::shared_ptr<Conn>;
 
+// An image's pixels as the front-end sent them (IMAGE): rows of w RGB bytes.
+struct Pixels {
+  int w = 0, h = 0;
+  std::vector<uint8_t> rgb;
+};
+using PixelsP = std::shared_ptr<const Pixels>;
+
+// A SUBMIT's image: its span [start, start + span) and its pixels (null: the engine does not hold them).
+struct Image {
+  uint64_t key = 0;
+  int start = 0, span = 0;
+  PixelsP px;
+};
+
 struct Request {
   ConnP conn;
   fe::SubmitHeader h{};
   std::vector<int32_t> stop, prompt;
+  std::vector<Image> imgs;
+  std::string bad;  // what is wrong with its images (start() refuses it)
   double t_recv = 0;
 };
 
@@ -165,7 +193,8 @@ struct Frame {
 
 class Io {
  public:
-  Io(const std::string& path, std::vector<char> hello) : path_(path), hello_(std::move(hello)) {
+  Io(const std::string& path, std::vector<char> hello, size_t image_bytes)
+      : path_(path), hello_(std::move(hello)), img_budget_(image_bytes) {
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -251,21 +280,53 @@ class Io {
       fe::HelloFe hi;
       if (p.size() < sizeof hi) return false;
       std::memcpy(&hi, p.data(), sizeof hi);
-      if (hi.version != fe::kVersion) {
-        std::fprintf(stderr, "serve: front-end speaks version %u, not %u\n", hi.version, fe::kVersion);
+      if (hi.version < fe::kMinVersion || hi.version > fe::kVersion) {
+        std::fprintf(stderr, "serve: front-end speaks version %u, not %u to %u\n", hi.version, fe::kMinVersion,
+                     fe::kVersion);
         return false;
       }
+    } else if (h.type == fe::kImage) {
+      fe::ImageHeader ih;
+      if (p.size() < sizeof ih) return false;
+      std::memcpy(&ih, p.data(), sizeof ih);
+      model::detail::ImgGeom g;
+      if (!model::detail::ImgGeom::of((int)ih.width, (int)ih.height, g) ||
+          p.size() != sizeof ih + (size_t)ih.width * ih.height * 3) {
+        std::fprintf(stderr, "serve: an IMAGE of %u x %u pixels in %zu bytes\n", ih.width, ih.height, p.size());
+        return false;
+      }
+      auto px = std::make_shared<Pixels>();
+      px->w = (int)ih.width, px->h = (int)ih.height;
+      px->rgb.assign(p.begin() + sizeof ih, p.end());
+      cache_put(ih.key, std::move(px));
     } else if (h.type == fe::kSubmit) {
       Event e;
       Request& r = e.rq;
       if (p.size() < sizeof r.h) return false;
       std::memcpy(&r.h, p.data(), sizeof r.h);
-      if (p.size() != sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt)) return false;
+      if (p.size() != sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt) + sizeof(fe::ImageRef) * r.h.n_images)
+        return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
       if (!r.stop.empty()) std::memcpy(r.stop.data(), a, r.stop.size() * 4);
       if (!r.prompt.empty()) std::memcpy(r.prompt.data(), a + r.stop.size() * 4, r.prompt.size() * 4);
+      a += 4 * (r.stop.size() + r.prompt.size());
+      for (uint32_t i = 0; i < r.h.n_images; ++i) {
+        fe::ImageRef ir;
+        std::memcpy(&ir, a + i * sizeof ir, sizeof ir);
+        model::detail::ImgGeom g;
+        if (!model::detail::ImgGeom::of((int)ir.width, (int)ir.height, g)) {
+          r.bad = "an image of " + std::to_string(ir.width) + " x " + std::to_string(ir.height) + " pixels";
+          break;
+        }
+        Image im;
+        im.key = ir.key, im.start = (int)std::min<uint32_t>(ir.start, 1u << 30), im.span = g.span;
+        im.px = cache_get(ir.key);
+        if (im.px && (im.px->w != (int)ir.width || im.px->h != (int)ir.height)) im.px = nullptr;  // another size
+        r.imgs.push_back(std::move(im));
+      }
+      cache_trim();  // what this request needs it holds itself
       r.conn = c;
       r.t_recv = now_s();
       push(std::move(e));
@@ -326,8 +387,35 @@ class Io {
     }
   }
 
+  // The images' pixels by key (the reader's alone): least recently used last. An IMAGE never evicts, so that
+  // the IMAGEs sent ahead of a SUBMIT are all there when it comes; a SUBMIT trims the cache to its budget.
+  void cache_put(uint64_t key, PixelsP px) {
+    const auto it = img_.find(key);
+    if (it != img_.end()) img_bytes_ -= it->second->second->rgb.size(), lru_.erase(it->second);
+    img_bytes_ += px->rgb.size();
+    lru_.emplace_front(key, std::move(px));
+    img_[key] = lru_.begin();
+  }
+  PixelsP cache_get(uint64_t key) {
+    const auto it = img_.find(key);
+    if (it == img_.end()) return nullptr;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return lru_.front().second;
+  }
+  void cache_trim() {
+    while (img_bytes_ > img_budget_ && !lru_.empty()) {
+      img_bytes_ -= lru_.back().second->rgb.size();
+      img_.erase(lru_.back().first);
+      lru_.pop_back();
+    }
+  }
+
   std::string path_;
   std::vector<char> hello_;
+  const size_t img_budget_;
+  size_t img_bytes_ = 0;
+  std::list<std::pair<uint64_t, PixelsP>> lru_;
+  std::map<uint64_t, std::list<std::pair<uint64_t, PixelsP>>::iterator> img_;
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
@@ -401,9 +489,9 @@ int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
 // issued (and their GPU time), the chunks' GPU time (Model::prefill_split; rows: steps of run_rows), host
 // ms from the first token to the decode command, and from it to the first sample.
 struct Turn {
-  double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1;
+  double ops_ms = 0, ops_gpu_ms = 0, rows_ms = 0, tail_ms = 0, dec1_ms = -1, vis_ms = 0;
   float pf[4] = {};
-  int chunks = 0;
+  int chunks = 0, imgs = 0;  // prefill chunks; images' spans computed
   bool pending = false;  // the last chunk's split, read once the first token is out
   void add_split(const model::Model& m) {
     float f[4];
@@ -426,6 +514,7 @@ struct Flight {
   double t_start = 0, t_first = 0, t_paused = 0;
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
+  std::string err;                           // a kError's message
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
 };
@@ -526,7 +615,7 @@ class Server {
         s.enc_snaps.resize(ne);
         for (int& e : s.enc_snaps) e = r.get<int32_t>();
         bool ok = r.ok && id && !kept.count(id) && s.h > 0 && wall - s.t_used <= o_.keep_age_s;
-        for (const int32_t t : s.hist) ok = ok && t >= 0 && t < model::kVocab;
+        for (const int32_t t : s.hist) ok = ok && ((t >= 0 && t < model::kVocab) || model::is_image_id(t));
         const model::Model::StateInfo si = m_.state_info(s.h);
         ok = ok && si.on_disk && si.saved <= nh && si.end_pos <= nh;
         for (const auto& [k, x] : kept) ok = ok && x.h != s.h;
@@ -869,7 +958,8 @@ class Server {
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
     else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
     for (const int32_t t : f.rq.prompt)
-      if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
+      if (err.empty() && (t < 0 || t >= model::kVocab) && !model::is_image_id(t)) err = "token id out of range";
+    if (err.empty()) err = check_images(f.rq);
     if (!err.empty() || Io::cancelled(f.rq)) {
       done(f.rq, err.empty() ? fe::kCancelled : fe::kError, 0, 0, f.t_start, 0, err);
       return Io::forget(f.rq);
@@ -884,6 +974,61 @@ class Server {
       f.t_paused = now_s();
       rot_.push_front(std::move(f));
     }
+  }
+
+  // What is wrong with rq's images ("": nothing): every image a span of the prompt, in order, apart, and the
+  // image ids exactly their positions.
+  std::string check_images(const Request& rq) const {
+    if (!rq.bad.empty()) return rq.bad;
+    if (!rq.imgs.empty() && !m_.vision()) return "this engine has no vision tower (--vision)";
+    const int n = (int)rq.prompt.size();
+    int at = 0;  // positions before it checked
+    for (const Image& im : rq.imgs) {
+      if (im.start < at || im.start + im.span > n) return "an image's span out of order or past the prompt";
+      for (; at < im.start; ++at)
+        if (model::is_image_id(rq.prompt[at])) return "an image id at position " + std::to_string(at) + ", outside the images";
+      for (; at < im.start + im.span; ++at)
+        if (!model::is_image_id(rq.prompt[at])) return "a token id in an image's span, at position " + std::to_string(at);
+    }
+    for (; at < n; ++at)
+      if (model::is_image_id(rq.prompt[at])) return "an image id at position " + std::to_string(at) + ", outside the images";
+    return "";
+  }
+  // the first of f's images whose span ends after position q and whose pixels the request lacks (null: none)
+  static const Image* lacking(const Flight& f, int q) {
+    for (const Image& im : f.rq.imgs)
+      if (im.start + im.span > q && !im.px) return &im;
+    return nullptr;
+  }
+  // A first run that would compute an image the engine holds no pixels of: DONE kNeedImages with the restart
+  // point as cached tokens, and nothing else done (the front-end sends the images, then the request again).
+  bool need_images(Flight& f, int q) {
+    const uint64_t id = f.rq.h.session_id;
+    std::printf("serve: req %llu needs the pixels of its images after position %d\n", (unsigned long long)f.rq.h.req_id, q);
+    done(f.rq, fe::kNeedImages, (uint32_t)q, 0, f.t_start, 0);
+    Io::forget(f.rq);
+    flying_.erase(id);
+    if (later_.erase(id)) release(id);
+    for (auto it = held_.begin(); it != held_.end();)  // the session's held requests go on, in order
+      if (it->h.session_id == id) ready_.push_back(std::move(*it)), it = held_.erase(it);
+      else ++it;
+    return false;
+  }
+  // image im's span into the span pool on every rank, after forgetting the spans that end by `drop`
+  void vision(const Image& im, int drop, Turn& tu) {
+    Cmd c{};
+    c.op = kCmdVision;
+    c.pos0 = im.start;
+    c.rows = im.px->w;
+    c.n = im.px->h;
+    c.limit = drop;
+    const double t = now_s();
+    wd_.started = t;
+    issue(c);
+    run_vision(m_, c, im.px->rgb.data());
+    wd_.started = 0;
+    tu.vis_ms += 1e3 * (now_s() - t);
+    ++tu.imgs;
   }
 
   // Flight f's prompt run in a slot: the request's first (resume false), or the resume of a request whose
@@ -929,6 +1074,11 @@ class Server {
     const int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
+    if (lacking(f, q)) {  // the session's state is as it was
+      if (!resume) return need_images(f, q);
+      f.err = "a resume from position " + std::to_string(q) + " needs pixels the request did not bring";
+      return ended(f, fe::kError);
+    }
     NVTX_RANGE("req %llu new %d ctx %d %s", (unsigned long long)h.req_id, n - q, n, kHow[pl.how]);
     if (!resume) {
       f.q = q, f.pl = pl;
@@ -1022,7 +1172,11 @@ class Server {
       m_.set_tokens(c.pos0, c.n, t.data());
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
-    // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
+    // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step (not one with image positions).
+    // Before each chunk the spans of the images it reaches (the first forgets the pool's spans of other runs).
+    size_t ni = 0;
+    while (ni < f.rq.imgs.size() && f.rq.imgs[ni].start + f.rq.imgs[ni].span <= q) ++ni;
+    bool fresh = true;
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
@@ -1043,8 +1197,11 @@ class Server {
       for (int sn = (pos / o_.snap_every + 1) * o_.snap_every; sn <= pos + R; sn += o_.snap_every)
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
+      for (; ni < f.rq.imgs.size() && f.rq.imgs[ni].start < pos + R; ++ni, fresh = false)
+        vision(f.rq.imgs[ni], fresh ? INT32_MAX : pos, tu);
+      const bool img = std::any_of(prompt.begin() + pos, prompt.begin() + pos + R, model::is_image_id);
       wd_.started = now_s();
-      if (R <= o_.small_rows && !ced) {
+      if (R <= o_.small_rows && !ced && !img) {
         c.op = kCmdRows;
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
         issue(c);
@@ -1408,7 +1565,7 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+    done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err);
     Io::forget(f.rq);
     const double t_end = now_s();
     flying_.erase(h.session_id);
@@ -1441,9 +1598,15 @@ class Server {
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                why == fe::kStop        ? "stop"
+                : why == fe::kLength    ? "length"
+                : why == fe::kCancelled ? "cancelled"
+                : why == fe::kError     ? "error"
+                                        : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
+    if (u.imgs)
+      std::printf("serve: req %llu images: %d spans computed in %.1f ms\n", (unsigned long long)h.req_id, u.imgs, u.vis_ms);
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
                 "head %.1f ms, draft windows %.1f ms, rows %.1f ms; first token to decode %.1f ms, first decode step "
                 "%.1f ms\n",
@@ -1496,7 +1659,9 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  const uint32_t features = m.vision() ? fe::kFeatImages : 0;  // version 2: after the name
+  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).add(&features).take(),
+        o.image_cache_bytes);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   Server s(m, ring, wd, o, io, budget);

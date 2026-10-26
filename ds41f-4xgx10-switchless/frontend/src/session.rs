@@ -5,11 +5,19 @@
 //! sent as that session's own token ids, which is what is in the engine's KV state; the rest is
 //! tokenised on its own from a cut next to an added token, where tokenisation restarts anyway.
 //!
+//! Images (docs/vision.md): the text holds an image's placeholder, the ids its span (image.rs), whose
+//! last id counts the placeholder's bytes and the others none; the session keeps its images' keys in
+//! order, and a prefix shared with a session ends at the first image that is not the same.
+//!
 //! The table outlives a stop (`save`, `load`; docs/engine.md, "Kept sessions"): the engine keeps its
 //! sessions across a planned stop, and the table is what finds them again. It holds the conversations'
 //! text, so its file is ours alone: mode 0600 in a directory of mode 0700, written whole or not at all.
 
+use crate::encoding::IMAGE_PLACEHOLDER;
+use crate::image::{is_image_id, is_span_end, Image};
+use crate::protocol::ImageRef;
 use crate::tokenizer::Tokenizer;
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -27,6 +35,8 @@ struct Session {
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
     ends: Vec<usize>,
+    /// the keys of the images in the text, in order
+    keys: Vec<u64>,
     prompt_len: usize,
     busy: bool,
     last_used: u64,
@@ -41,6 +51,8 @@ pub struct Plan {
     /// Leading ids taken from a session (the rest is tokenised).
     pub reused: usize,
     pub ids: Vec<u32>,
+    /// the images' spans in `ids`
+    pub images: Vec<ImageRef>,
     /// For the log, counts only: the session whose text shares the most with the prompt (0: none
     /// shares any), the bytes it shares, and the ids its history has in common with `ids`.
     pub matched: u64,
@@ -83,6 +95,25 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+/// The bytes of id's text: an image span's last id holds the placeholder's.
+fn id_len(tok: &Tokenizer, id: u32) -> usize {
+    if is_span_end(id) {
+        IMAGE_PLACEHOLDER.len()
+    } else {
+        tok.token_bytes(id).len()
+    }
+}
+
+fn ends_of(tok: &Tokenizer, ids: &[u32]) -> Vec<usize> {
+    let mut at = 0;
+    ids.iter()
+        .map(|&id| {
+            at += id_len(tok, id);
+            at
+        })
+        .collect()
 }
 
 fn unix_now() -> u64 {
@@ -146,7 +177,8 @@ impl SessionTable {
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
-            if s.busy || now.saturating_sub(s.t_used) > max_age_s {
+            // a session with images is not kept: their keys are this process's
+            if s.busy || now.saturating_sub(s.t_used) > max_age_s || !s.keys.is_empty() {
                 continue;
             }
             n += 1;
@@ -243,7 +275,7 @@ impl SessionTable {
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, keys: Vec::new(), prompt_len, busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -262,20 +294,36 @@ impl SessionTable {
         id
     }
 
-    /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
-    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+    /// Choose the session and the token ids for a prompt whose placeholders are `images`, in order.
+    /// The chosen session is busy until `finish` or `abandon`. Returns the plan and the sessions to
+    /// RELEASE on the engine.
+    pub fn plan(&mut self, text: &str, images: &[Arc<Image>], tok: &Tokenizer, threads: usize) -> Result<(Plan, Vec<u64>), String> {
+        let marks: Vec<usize> = text.match_indices(IMAGE_PLACEHOLDER).map(|(a, _)| a).collect();
+        if marks.len() != images.len() {
+            return Err(format!("the prompt holds {} image placeholders for {} images", marks.len(), images.len()));
+        }
+        let image_tok = if images.is_empty() { None } else { Some(tok.token_id(IMAGE_PLACEHOLDER).ok_or("the tokenizer has no image placeholder")?) };
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
-            let n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let mut n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            // up to the first image that is not the session's
+            for (j, &a) in marks.iter().enumerate() {
+                if a >= n {
+                    break;
+                }
+                if s.keys.get(j) != Some(&images[j].key) {
+                    n = a;
+                    break;
+                }
+            }
             if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
                 top = Some((id, n));
             }
         }
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
         let (mut plan, cut) = match best {
-            None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
+            None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), images: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
             Some((sid, mut shared)) => {
                 while !text.is_char_boundary(shared) {
                     shared -= 1;
@@ -290,7 +338,9 @@ impl SessionTable {
                     }
                     for p in [a, e] {
                         if p <= shared && p > cut.0 {
-                            if let Ok(k) = s.ends.binary_search(&p) {
+                            // the first id that ends there (an image span's others end where it starts)
+                            let k = s.ends.partition_point(|&x| x < p);
+                            if k < s.ends.len() && s.ends[k] == p {
                                 cut = (p, k + 1);
                             }
                         }
@@ -298,15 +348,45 @@ impl SessionTable {
                 }
                 let ids = s.ids[..cut.1].to_vec();
                 let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
+                let images = Vec::new();
                 let plan = if in_place {
-                    Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
+                    Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, images, matched: 0, shared: 0, common: 0 }
                 } else {
-                    Plan { session_id: self.new_id(), base_session_id: sid, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
+                    Plan { session_id: self.new_id(), base_session_id: sid, reused: cut.1, ids, images, matched: 0, shared: 0, common: 0 }
                 };
                 (plan, cut.0)
             }
         };
-        plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
+        // the rest, its placeholders' ids the images' spans
+        let mut j = marks.iter().take_while(|&&a| a < cut).count();
+        for id in tok.encode_parallel(&text[cut..], threads) {
+            if Some(id) == image_tok {
+                let im = images.get(j).ok_or("more image placeholders than images")?;
+                plan.ids.extend(im.ids());
+                j += 1;
+            } else {
+                plan.ids.push(id);
+            }
+        }
+        if j != images.len() {
+            return Err(format!("{} of the {} image placeholders tokenised as such", j, images.len()));
+        }
+        // each image's span: the positions of its ids
+        let mut at = 0;
+        for im in images {
+            let ids = im.ids();
+            while at < plan.ids.len() && !is_image_id(plan.ids[at]) {
+                at += 1;
+            }
+            if plan.ids.get(at..at + ids.len()) != Some(&ids[..]) {
+                return Err("an image's span is not where its placeholder is".into());
+            }
+            plan.images.push(ImageRef { key: im.key, start: at as u32, width: im.width, height: im.height });
+            at += ids.len();
+        }
+        if plan.ids[at..].iter().any(|&x| is_image_id(x)) {
+            return Err("image positions past the last image".into());
+        }
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
@@ -318,6 +398,7 @@ impl SessionTable {
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
+            keys: Vec::new(),
             prompt_len: 0,
             busy: false,
             last_used: clock,
@@ -327,30 +408,30 @@ impl SessionTable {
         s.last_used = clock;
         s.t_used = unix_now();
         let released = self.evict(plan.session_id);
-        (plan, released)
+        Ok((plan, released))
     }
 
-    /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
+    /// Record what the session holds after a request: the prompt (with these images' keys, in order)
+    /// and the generated ids.
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], keys: &[u64], generated: &[u32], tok: &Tokenizer) {
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
-        // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
+        // Generated text that is not valid UTF-8 cannot come back verbatim, nor can an image placeholder
+        // without an image; keep the prompt only.
         if let Ok(g) = std::str::from_utf8(&gen_bytes) {
-            text.push_str(g);
-            ids.extend_from_slice(generated);
+            if !g.contains(IMAGE_PLACEHOLDER) {
+                text.push_str(g);
+                ids.extend_from_slice(generated);
+            }
         }
-        let mut ends = Vec::with_capacity(ids.len());
-        let mut at = 0;
-        for &id in &ids {
-            at += tok.token_bytes(id).len();
-            ends.push(at);
-        }
-        debug_assert_eq!(at, text.len());
+        let ends = ends_of(tok, &ids);
+        debug_assert_eq!(ends.last().copied().unwrap_or(0), text.len());
         s.text = text;
         s.ids = ids;
         s.ends = ends;
+        s.keys = keys.to_vec();
         s.prompt_len = prompt_text.len();
         s.busy = false;
     }
@@ -393,18 +474,18 @@ mod tests {
 
     #[test]
     fn reuses_the_models_own_ids() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Ok(tok) = Tokenizer::from_file(std::env::var("DSFRONT_TOKENIZER").as_deref().unwrap_or(TOKENIZER)) else { return };
         let mut t = SessionTable::new(8, 1 << 20);
         let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.";
         let p1 = format!("{sys}<｜User｜>hello<｜Assistant｜></think>");
-        let (plan, _) = t.plan(&p1, &tok, 1);
+        let (plan, _) = t.plan(&p1, &[], &tok, 1).unwrap();
         assert_eq!(plan.ids, tok.encode(&p1));
         // the model spelled "Hi there" in single letters, which BPE would never produce
         let mut gen: Vec<u32> = "Hi there".chars().map(|c| tok.encode(&c.to_string())[0]).collect();
         gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
-        t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok);
+        t.finish(plan.session_id, &p1, &plan.ids, &[], &gen, &tok);
         let p2 = format!("{p1}Hi there<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = t.plan(&p2, &tok, 1);
+        let (plan2, _) = t.plan(&p2, &[], &tok, 1).unwrap();
         assert_eq!(plan2.session_id, plan.session_id);
         let mut want = plan.ids.clone();
         want.extend(&gen);
@@ -414,15 +495,55 @@ mod tests {
         assert_eq!(tok.decode(&plan2.ids), p2);
         // the same system prompt in another conversation forks instead of taking over the session
         let p3 = format!("{sys}<｜User｜>something else entirely<｜Assistant｜></think>");
-        let (plan3, _) = t.plan(&p3, &tok, 1);
+        let (plan3, _) = t.plan(&p3, &[], &tok, 1).unwrap();
         assert_ne!(plan3.session_id, plan.session_id);
         assert_eq!(plan3.base_session_id, plan.session_id);
         assert_eq!(tok.decode(&plan3.ids), p3);
     }
 
     #[test]
+    fn images_are_spans_and_tell_sessions_apart() {
+        let Ok(tok) = Tokenizer::from_file(std::env::var("DSFRONT_TOKENIZER").as_deref().unwrap_or(TOKENIZER)) else { return };
+        let img = |key: u64, w: u32, h: u32| Arc::new(Image { key, width: w, height: h, rgb: Arc::new(vec![0; (w * h * 3) as usize]) });
+        let (a, b, c) = (img(1, 546, 546), img(2, 546, 546), img(3, 42, 14));
+        let mut t = SessionTable::new(8, 1 << 20);
+        let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.";
+        let p1 = format!("{sys}<｜User｜>{IMAGE_PLACEHOLDER}what colour is this image?<｜Assistant｜></think>");
+        let (plan, _) = t.plan(&p1, &[a.clone()], &tok, 1).unwrap();
+        let head = tok.encode(&format!("{sys}<｜User｜>"));
+        assert_eq!(plan.ids[..head.len()], head[..]);
+        assert_eq!(plan.ids[head.len()..head.len() + a.span()], a.ids()[..]);
+        assert_eq!(plan.ids[head.len() + a.span()..], tok.encode("what colour is this image?<｜Assistant｜></think>")[..]);
+        assert_eq!(plan.images, vec![ImageRef { key: 1, start: head.len() as u32, width: 546, height: 546 }]);
+        let gen = tok.encode("Red.<｜end▁of▁sentence｜>");
+        t.finish(plan.session_id, &p1, &plan.ids, &[1], &gen, &tok);
+        // the next turn, two more images side by side: in place, every id of the first turn reused
+        let p2 = format!("{p1}Red.<｜end▁of▁sentence｜><｜User｜>{IMAGE_PLACEHOLDER}{IMAGE_PLACEHOLDER}and these?<｜Assistant｜></think>");
+        let (plan2, _) = t.plan(&p2, &[a.clone(), b.clone(), c.clone()], &tok, 1).unwrap();
+        assert_eq!(plan2.session_id, plan.session_id);
+        assert_eq!(plan2.reused, plan.ids.len() + gen.len());
+        let s2 = plan.ids.len() + gen.len() + tok.encode("<｜User｜>").len();
+        assert_eq!(plan2.images.iter().map(|r| r.start as usize).collect::<Vec<_>>(), vec![head.len(), s2, s2 + b.span()]);
+        assert_eq!(plan2.ids[s2 + b.span()..s2 + b.span() + c.span()], c.ids()[..]);
+        // the first prompt with another image: a fork that reuses what comes before the image
+        let (plan3, _) = t.plan(&p1, &[b.clone()], &tok, 1).unwrap();
+        assert_eq!(plan3.base_session_id, plan.session_id);
+        assert_eq!(plan3.reused, head.len());
+        assert_eq!(plan3.ids[head.len()..head.len() + b.span()], b.ids()[..]);
+        // a prompt whose placeholders and images disagree
+        assert!(t.plan(&p1, &[], &tok, 1).is_err());
+        // a session with images is not saved
+        let dir = std::env::temp_dir().join(format!("dsfront-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        t.finish(plan2.session_id, &p2, &plan2.ids, &[1, 2, 3], &gen, &tok);
+        t.abandon(plan3.session_id);
+        assert_eq!(t.save(&dir.join("t"), 3600), Ok(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_plan_says_where_it_starts() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Ok(tok) = Tokenizer::from_file(std::env::var("DSFRONT_TOKENIZER").as_deref().unwrap_or(TOKENIZER)) else { return };
         let mut t = SessionTable::new(8, 1 << 20);
         // pi-like: a long system text that ends with the time, then the tools and the first message
         let body = "You are an expert coding assistant. Read files, run commands and edit code.\n".repeat(40);
@@ -430,12 +551,12 @@ mod tests {
             format!("<｜begin▁of▁sentence｜><｜System｜>{body}Current date and time: Monday, October 12, 2026 at {time}\n\n## Tools\n\nnone<｜User｜>{msg}<｜Assistant｜></think>")
         };
         let a = conv("09:14:08 AM", "fix the build");
-        let (pa, _) = t.plan(&a, &tok, 1);
+        let (pa, _) = t.plan(&a, &[], &tok, 1).unwrap();
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares a byte", pa.session_id));
-        t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok);
+        t.finish(pa.session_id, &a, &pa.ids, &[], &tok.encode("Done."), &tok);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
-        let (pb, _) = t.plan(&b, &tok, 1);
+        let (pb, _) = t.plan(&b, &[], &tok, 1).unwrap();
         assert_eq!(pb.base_session_id, pa.session_id);
         assert_eq!(pb.ids, tok.encode(&b), "the ids are a cold run's");
         let head = tok.encode(&b[..b.find("09:15").unwrap()]).len();
@@ -445,13 +566,13 @@ mod tests {
         assert!(d.ends_with(&format!("of {} bytes, {} ids in common", b.len(), pb.common)), "{d}");
         // the next turn of the first: in place
         let a2 = format!("{a}Done.<｜end▁of▁sentence｜><｜User｜>thanks<｜Assistant｜></think>");
-        let (pa2, _) = t.plan(&a2, &tok, 1);
+        let (pa2, _) = t.plan(&a2, &[], &tok, 1).unwrap();
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
-        t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok);
+        t.finish(pa2.session_id, &a2, &pa2.ids, &[], &tok.encode("Sure."), &tok);
         // a prompt that shares only the BOS and a few bytes: a new session, which names no base
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
-        let (pc, _) = t.plan(c, &tok, 1);
+        let (pc, _) = t.plan(c, &[], &tok, 1).unwrap();
         assert_eq!(pc.base_session_id, 0);
         let n = common_prefix(c.as_bytes(), a.as_bytes());
         assert!(n > 0 && n < MIN_SHARED);
@@ -462,17 +583,17 @@ mod tests {
 
     #[test]
     fn a_saved_table_finds_its_sessions_again() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Ok(tok) = Tokenizer::from_file(std::env::var("DSFRONT_TOKENIZER").as_deref().unwrap_or(TOKENIZER)) else { return };
         let dir = std::env::temp_dir().join(format!("dsfront-table-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
         let p1 = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
-        let (plan, _) = t.plan(p1, &tok, 1);
+        let (plan, _) = t.plan(p1, &[], &tok, 1).unwrap();
         let gen = tok.encode("Hi there.");
-        t.finish(plan.session_id, p1, &plan.ids, &gen, &tok);
-        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1);
+        t.finish(plan.session_id, p1, &plan.ids, &[], &gen, &tok);
+        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &[], &tok, 1).unwrap();
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir(repo.join("run")).unwrap();
@@ -489,7 +610,7 @@ mod tests {
         assert!(!path.exists(), "the file goes once read");
         assert!(u.next_id > busy.session_id, "ids go on after the saved table's");
         let p2 = format!("{p1}Hi there.<｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = u.plan(&p2, &tok, 1);
+        let (plan2, _) = u.plan(&p2, &[], &tok, 1).unwrap();
         assert_eq!(plan2.session_id, plan.session_id);
         assert_eq!(plan2.reused, plan.ids.len() + gen.len());
         assert_eq!(tok.decode(&plan2.ids), p2);
