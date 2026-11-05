@@ -65,6 +65,9 @@ enum : int32_t {
   // BatchEntry's and then their tokens follow as payloads. (20: clear of the batch commands added beside it.)
   kCmdBatchTf = 20,
   kCmdSpecBatch = 8,  // spec_batch_loop (B3): the same with drafts; the Cmd's spec_* fields as kCmdDecode's
+  // run_vision (docs/vision.md): an image's span for the prefill chunks that follow, at pos0, of rows x n pixels
+  // (rank 0's, which the model all-gathers), after forgetting the spans that end by `limit` (rows 0: only that)
+  kCmdVision = 9,
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -121,6 +124,8 @@ model::Ctl to_ctl(const Cmd& c);
 uint64_t run_prefill(model::Model& m, const Cmd& c);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
+// kCmdVision on this rank (Model::vision_span); rgb: rank 0's pixels (null on the others). Waits for it.
+void run_vision(model::Model& m, const Cmd& c, const uint8_t* rgb);
 
 // The decode loop, run by every rank alike. Step i feeds token tok_i at position pos0 + i (tok_0 =
 // c.tokens[0]) and samples tok_{i+1}; step i + 1 is queued before step i ends, with its token left

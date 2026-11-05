@@ -167,9 +167,11 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st);
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
-// scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
+// scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale. With bias_vl and tok, a row
+// whose tok >= kVlTok (an image position, model::kImageIdBase) selects with bias_vl instead.
+constexpr int32_t kVlTok = 0x40000000;
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                 cudaStream_t st);
+                 cudaStream_t st, const float* bias_vl = nullptr, const int* tok = nullptr);
 
 // ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
 

@@ -12,6 +12,12 @@ constexpr int kHc = 4;                      // residual copies (mHC)
 constexpr int kHcDim = kHc * kDim;          // 20480
 constexpr int kMix = 24;                    // (2 + hc) * hc mixes per sublayer
 constexpr int kVocab = 129280;
+// Images (docs/vision.md): every position of an image's span in the prompt carries an id at or above this, one
+// the front-end derives from the image's pixels, so that the sessions' common prefixes tell images apart. Such
+// a position takes its embedding from the vision tower (Model::vision_span), the MoE routers' second bias
+// (ffn.gate.bias_vl), and no part in Engram (no n-gram spans it, its rows add nothing).
+constexpr int32_t kImageIdBase = 0x40000000;
+constexpr bool is_image_id(int32_t t) { return t >= kImageIdBase; }
 constexpr int kVocabPart = kVocab / kRanks;  // 32320 head rows per rank
 // Rows per step, at most (docs/batching.md, B4): one session's decode (1), verify (<= 6) or prefill-by-steps
 // rows (<= kMaxSessRows), or several sessions' runs of consecutive rows (Model::launch_batch) up to 16. The

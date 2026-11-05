@@ -60,6 +60,7 @@ struct LayerW {
   // FFN
   uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
   const float* gate_bias = nullptr;
+  const float* gate_bias_vl = nullptr;  // the image positions' selection bias (null: the file has none)
   dsk::MoeWeights moe{};
   // mHC: the full projections [24][20480] (all-gathered at bind), base [24], scale [3]
   float* hc_fn[2] = {};
@@ -97,6 +98,7 @@ constexpr size_t kRingKvBytes = (size_t)attn::kRing * kHead, kRingScBytes = (siz
 struct Prefill;  // prefill.cu's buffers
 struct Store;    // state.cu's sessions
 struct Spec;     // spec.cu's draft module and spec steps
+struct Vision;   // vision.cu's tower and the images' spans
 
 }  // namespace detail
 
@@ -202,6 +204,7 @@ struct Model::Impl {
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
+  std::unique_ptr<detail::Vision> vis;
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
 
   Impl(int r, const Options& op);

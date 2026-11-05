@@ -44,6 +44,8 @@ struct ServeOptions {
   // --profile-from-req N: request N's first command opens nsys's capture range on every rank
   // (model::kFlagProfile; nsys --capture-range=cudaProfilerApi), until the server stops. 0: never.
   uint64_t profile_from_req = 0;
+  // --image-cache-mib: the images' pixels (IMAGE frames) kept for the SUBMITs to come, least recently used out
+  size_t image_cache_bytes = 512ull << 20;
 };
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.

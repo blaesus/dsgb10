@@ -32,7 +32,9 @@ __device__ float block_sum(float v, float* red) {
 
 __global__ void k_embed(const bf16* table, const int* tokens, bf16* x, float* pre_mix) {
   const int r = blockIdx.x;
-  const uint4* src = reinterpret_cast<const uint4*>(table + (size_t)tokens[r] * kDim);
+  // an image position's row comes from its span (embed_images); never read past the table for its id
+  const int t = tokens[r];
+  const uint4* src = reinterpret_cast<const uint4*>(table + (size_t)(t >= 0 && t < kVocab ? t : 0) * kDim);
   uint4* dst = reinterpret_cast<uint4*>(x + (size_t)r * kHcDim);
   for (int i = threadIdx.x; i < kDim / 8; i += blockDim.x) {
     const uint4 v = src[i];
@@ -75,6 +77,18 @@ __global__ void k_unpack_gate(const float* gath, int R, float* logits) {
 __global__ void k_f32_to_bf16(const float* in, bf16* out, int n) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
     out[i] = __float2bfloat16_rn(in[i]);
+}
+
+__global__ void k_embed_images(const bf16* rows, const int* src, bf16* x) {
+  const int r = blockIdx.x, j = src[r];
+  if (j < 0) return;
+  const uint4* s = reinterpret_cast<const uint4*>(rows + (size_t)j * kDim);
+  uint4* dst = reinterpret_cast<uint4*>(x + (size_t)r * kHcDim);
+  for (int i = threadIdx.x; i < kDim / 8; i += blockDim.x) {
+    const uint4 v = s[i];
+#pragma unroll
+    for (int c = 0; c < kHc; ++c) dst[c * (kDim / 8) + i] = v;
+  }
 }
 
 __global__ void k_round_bf16(float* x, size_t n) {
@@ -132,7 +146,7 @@ __global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, 
 }
 
 // grid (R, 4): one copy of one row.
-__global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y) {
+__global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, const int* tok) {
   __shared__ float red[32];
   const int p = blockIdx.x, c = blockIdx.y;
   const bf16* h = x + ((size_t)p * kHc + c) * kDim;
@@ -151,7 +165,8 @@ __global__ void k_engram_combine(const bf16* x, const uint8_t* gath, int R, bf16
   const float rstd = __fmul_rn(rsqrtf(__fadd_rn(__fdiv_rn(hs, (float)kDim), kNormEps)),
                                rsqrtf(__fadd_rn(__fdiv_rn(ks, (float)kDim), kNormEps)));
   const float d = __fmul_rn(__fmul_rn(dot, rstd), 0.013975424859373685f);  // dim ** -0.5
-  const float g = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
+  // an image position takes no part in Engram: its gate is 0 (engram.py's masked_fill), the stream as it was
+  const float g = tok && is_image_id(tok[p]) ? 0.f : 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
   bf16* yo = y + ((size_t)p * kHc + c) * kDim;
   __syncthreads();  // every h read above happened before y (which may alias x) is written
   for (int j = threadIdx.x; j < kDim; j += blockDim.x) {
@@ -188,6 +203,12 @@ void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* d
 
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s) {
   k_embed<<<R, 256, 0, s>>>(table, tokens, x, pre_mix);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_images(const bf16* rows, const int* src, int R, bf16* x, cudaStream_t s) {
+  if (R < 1) return;
+  k_embed_images<<<R, 256, 0, s>>>(rows, src, x);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -233,8 +254,8 @@ void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int
   CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s) {
-  k_engram_combine<<<dim3(R, kHc), 256, 0, s>>>(x, gath, R, y);
+void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s, const int* tok) {
+  k_engram_combine<<<dim3(R, kHc), 256, 0, s>>>(x, gath, R, y, tok);
   CUDA_CHECK(cudaGetLastError());
 }
 

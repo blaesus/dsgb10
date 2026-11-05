@@ -161,6 +161,22 @@ class Model {
   size_t code_head(int* raw_tiles = nullptr);
   // The Engram row store of this rank (owned by the caller).
   void set_engram(const engram::HashMap* map, engram::Store* store);
+  // Images (docs/vision.md). bind_vision: the vision tower (vision.*, aligner.*, image_* of the checkpoint, in
+  // one safetensors file: weights/vision_cut.py), this rank's share of it, and its buffers; every rank, after
+  // bind. Without it a prompt with an image position cannot be prefilled.
+  void bind_vision(const std::string& path);
+  bool vision() const;
+  size_t vision_bytes() const;  // device memory the vision tower holds: weights, buffers, the span pool
+  // The span of an image at positions [start, start + its span) for the prefill chunks that follow, its rows'
+  // embeddings computed now by the ViT and the aligner on every rank alike (collective): w x h pixels
+  // (multiples of 14, a span of at most 1024 positions), rgb h rows of w RGB bytes on rank 0 (not read on the
+  // others). The spans that end at or before `drop` are forgotten first (INT_MAX: every one); w = 0: only that.
+  // prefill() takes an image position's row from the span that holds it (it dies when none does).
+  void vision_span(int drop, int start, int w, int h, const uint8_t* rgb);
+  // The rows of positions [pos, pos + n) from the spans, bf16 [n][kDim] into out (host; waits). --mode vision.
+  void vision_read(int pos, int n, uint16_t* out);
+  // The ring's channel alone, for a model that binds no weights but the vision tower's (--mode vision).
+  void bind_channel(comm::Ring& ring);
   // Session slots (Options::slots). From now on the eager paths (prefill chunks, the state operations,
   // snapshots) act on slot s, and the steps launched have their rows in slot s. Every rank must make the
   // same calls. Slot 0 at the start.

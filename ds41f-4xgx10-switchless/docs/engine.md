@@ -107,6 +107,7 @@ GB10's 128 GB of LPDDR5X is shared by CPU and GPU (121 GiB visible). With `--max
 | spec step graph | 0.24 GiB | one for every context (index_dense reads the scan's length from the positions), captured at startup: its conditional bodies (8 row counts) live in device memory. It was one per 4096-position context bucket, ~210 MiB each: 3.33 GiB at 65536, about 13 GiB at 262144 |
 | session store | 12 GiB | serve: one pool reserved at startup, the same size on every rank (`--session-gib`, [Serving](#serving)) |
 | the store's disk tier | 528 MiB | serve: pinned host memory, 512 MiB of staging for spills in flight and two 8 MiB read buffers |
+| the vision tower | about 0.53 GB | with `--vision` ([vision.md](vision.md)): the rank's share of the ViT and the aligner, buffers for the largest image, and the span pool (2 x 1024 + `--prefill-rows` rows of 5120); plus up to `--image-cache-mib` (512) of the images' pixels on rank 0, host memory |
 
 Each process holds 71.1 GiB of GPU memory once its graphs exist (`nvidia-smi`: 72,830 MiB). Context
 costs little memory: about 890 B per position for all 40 layers, since the four compressed caches
@@ -456,7 +457,9 @@ SUBMIT, CANCEL, RELEASE in; HELLO, TOKENS, DONE out. A reader thread takes frame
 connection replaces the old one, whose requests then count as cancelled), a writer thread sends them,
 so the engine never blocks on the socket; both run on CPU 12. One thread runs the requests: a new one is
 prefilled while the others pause, and up to `--slots` of them decode together, taking turns when there
-are more ([Scheduling](#scheduling-time-slicing-and-batching)).
+are more ([Scheduling](#scheduling-time-slicing-and-batching)). With `--vision FILE` it takes images
+(protocol version 2, [vision.md](vision.md)): the spans of a prefill chunk's images are computed before it,
+on every rank.
 
 Prefill chunks are 8192 rows with CED (`--prefill-rows`; 4096 with `--exact`): 13 % less time per
 token than 4096, at 0.85 s per chunk. A new request's prefill runs whole while the requests decoding
@@ -834,6 +837,7 @@ Settings come from the environment of `start`, which writes them to `run/setting
 | `DSGB10_KEY_FILE` | `~/dsgb10-data/dev-api-key` | the API key, read by dsfront from the file. The file must be readable by its owner only; the key is on no command line |
 | `DSGB10_ENGINE_ARGS` | `--max-ctx 262144` | the engine's arguments after `--mode serve --socket …`; the rest are serve's defaults (CED, drafts with the FP8 drafter head) |
 | `DSGB10_FRONT_ARGS`, `DSGB10_NOTE` | | more dsfront arguments; text for `ring.owner` (how long the service will hold the ring) |
+| `DSGB10_FRONT_HOST`, `DSGB10_FRONT_HOST_BIN` | | dsfront on another host, so that rank 0's box does inference alone: an SSH destination rank 0 reaches key-only, and the dsfront binary there (built on that host, for its architecture). The supervisor stays on rank 0 and keeps one SSH connection open, which runs dsfront there and forwards the engine's socket to that host (`-R`) and dsfront's admin socket back (`-L`). `DSGB10_ADDR` are then that host's addresses, `DSGB10_KEY_FILE` a file there, and dsfront's log, pid and table are in the service's directory there. Its sshd needs `StreamLocalBindUnlink yes`. If the connection drops, dsfront there gets SIGTERM, which saves its table, and the supervisor restarts both after 2 s, as for a front-end that exited. `status` asks `/health` from that host. `DSGB10_FRONT_BIN` here is then the admin client only |
 | `DSGB10_BIN`, `DSGB10_FRONT_BIN` | `engine/build/server/dsgb10_rank`, `frontend/target/release/dsfront` | copied at start to `~/dsgb10/service/bin`, and from there to the workers once the service has the ring, so a later build does not change a running service |
 | `MIN_AVAIL_GIB` | 100 GiB | the MemAvailable every box needs before the engine starts |
 | `DSGB10_YIELD_IDLE_S` | 600 s | the ring is lent to a job that waits for it once dsfront has had no request for this long ([Borrowing the ring](#borrowing-the-ring)) |

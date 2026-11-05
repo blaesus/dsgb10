@@ -4,10 +4,13 @@
 //! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
 //! user turn, `MOCK_TOOL <name> <json args>` → that tool call (if tools are in the prompt),
 //! `MOCK_LOOP` → a repeating sentence, `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
-//! quoting it, anything else → a reply quoting the user.
+//! quoting it, anything else → a reply quoting the user. A prompt with images: the reply first says
+//! how many and their sizes. Images are kept by key per connection, as the engine does, and a request
+//! whose images it lacks gets NeedImages.
 
 use crate::encoding::{render_tool_calls, ASSISTANT_SP, THINK_END, THINK_START, USER_SP};
-use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FLAG_KEEP, FLAG_LOGPROBS, VERSION};
+use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, FEAT_IMAGES, FLAG_KEEP, FLAG_LOGPROBS, MIN_VERSION, VERSION};
+use std::collections::HashSet;
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -28,6 +31,8 @@ pub struct MockConfig {
     /// simulated prefill speed for uncached prompt tokens
     pub prefill_tok_per_s: f64,
     pub max_context: u32,
+    /// forget the images after each request (every later one that names them gets NeedImages first)
+    pub forget_images: bool,
 }
 
 type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
@@ -65,10 +70,12 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         eos_id: 1,
         max_sessions: 64,
         name: "mock".into(),
+        features: FEAT_IMAGES,
     };
     let _ = tx.send(Frame::HelloEngine(hello).encode());
     let cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut greeted = false;
+    let mut images: HashSet<u64> = HashSet::new();
     loop {
         let (ty, p) = match read_frame(&mut rd).await {
             Ok(Some(f)) => f,
@@ -83,7 +90,7 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
         };
         match frame {
             Frame::Hello { version } => {
-                if version != VERSION {
+                if !(MIN_VERSION..=VERSION).contains(&version) {
                     eprintln!("mock engine: front-end speaks version {version}");
                     break;
                 }
@@ -93,7 +100,32 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
                 eprintln!("mock engine: frame before HELLO");
                 break;
             }
+            Frame::Image { key, width, height, rgb } => {
+                if width % 14 != 0 || height % 14 != 0 || rgb.len() != width as usize * height as usize * 3 {
+                    eprintln!("mock engine: an image of {width} x {height} in {} bytes", rgb.len());
+                    break;
+                }
+                images.insert(key);
+            }
+            Frame::Submit(s) if s.images.iter().any(|r| !images.contains(&r.key)) => {
+                // what the engine does when it lacks them (it would restart at its common prefix)
+                let need = Done {
+                    req_id: s.req_id,
+                    reason: DoneReason::NeedImages,
+                    prompt_tokens: s.prompt.len() as u32,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    queue_us: 0,
+                    prefill_us: 0,
+                    decode_us: 0,
+                    error: String::new(),
+                };
+                let _ = tx.send(Frame::Done(need).encode());
+            }
             Frame::Submit(s) => {
+                if cfg.forget_images {
+                    images.clear();
+                }
                 let flag = Arc::new(AtomicBool::new(false));
                 cancels.lock().unwrap().insert(s.req_id, flag.clone());
                 let (tx, cfg, sessions, cancels) = (tx.clone(), cfg.clone(), sessions.clone(), cancels.clone());
@@ -159,7 +191,11 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     done.prefill_us = (t_first - t0).as_micros() as u64;
 
     let prompt_text = cfg.tok.decode(&s.prompt);
-    let script = script(&prompt_text);
+    let mut script = script(&prompt_text);
+    if !s.images.is_empty() {
+        let sizes: Vec<String> = s.images.iter().map(|r| format!("{}x{} at {}", r.width, r.height, r.start)).collect();
+        script.body = format!("[{} images: {}] {}", s.images.len(), sizes.join(", "), script.body);
+    }
     let pre = cfg.tok.encode(&script.prefix);
     let mut body = cfg.tok.encode(&script.body);
     if !script.endless {

@@ -20,7 +20,11 @@ stream socket that rank 0 listens on. The message layouts are in
 
 - Payloads are a fixed struct (a multiple of 8 bytes) followed by arrays in the order given below.
   All integers are little-endian, floats are IEEE `float`. There is no padding between arrays.
-- Both sides send `HELLO` first and close the connection if the other side's `version` differs.
+- Both sides send `HELLO` first. Rank 0 sends its own on accepting; the front-end reads it and answers
+  in that version. Version 2 (images, [below](#images-version-2)) is the current one: an engine of
+  version 2 takes a front-end of version 1 or 2, and dsfront of version 2 takes an engine of either
+  (it answers a version-1 engine as version 1, and sends it no image). Anything else closes the
+  connection.
 - Either side may close the socket at any time. The front-end reconnects with backoff and fails the
   requests that were in flight; rank 0 cancels everything the old connection submitted.
 - Rank 0 must never block on the socket: the front-end reads continuously. Frames from rank 0 for
@@ -33,15 +37,16 @@ Front-end → rank 0
 | type | name | payload |
 |---|---|---|
 | 0x01 | `HELLO` | `{u32 version; u32 reserved}` |
-| 0x02 | `SUBMIT` | `SubmitHeader`, `u32 stop_ids[n_stop_ids]`, `u32 prompt[n_prompt]` |
+| 0x02 | `SUBMIT` | `SubmitHeader`, `u32 stop_ids[n_stop_ids]`, `u32 prompt[n_prompt]`, `ImageRef images[n_images]` |
 | 0x03 | `CANCEL` | `{u64 req_id}` |
 | 0x04 | `RELEASE` | `{u64 session_id}`: the front-end will not continue this session; free its state |
+| 0x05 | `IMAGE` | `{u64 key; u32 width; u32 height}`, `u8 rgb[height][width][3]` (version 2) |
 
 Rank 0 → front-end
 
 | type | name | payload |
 |---|---|---|
-| 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]` |
+| 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]`, then (version 2) `u32 features`: 1 = images |
 | 0x82 | `TOKENS` | `{u64 req_id; u32 n; u32 flags}`, `u32 ids[n]`, then `f32 logprob[n]` if `flags & 1`, then `n * n_top` pairs `{u32 id; f32 logprob}` if `flags & 2` |
 | 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
 
@@ -60,12 +65,18 @@ struct SubmitHeader {            // 72 bytes
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
   uint32_t n_prompt;             // >= 1
+  uint32_t n_images;             // version 2: ImageRefs after the prompt (version 1: 0)
+};
+
+struct ImageRef {                // 24 bytes (version 2)
+  uint64_t key;                  // an IMAGE's
+  uint32_t start, width, height; // its span: prompt positions [start, start + span(width, height))
   uint32_t reserved;
 };
 
 struct DoneHeader {              // 56 bytes
   uint64_t req_id;
-  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR
+  uint32_t reason;               // 0 STOP, 1 LENGTH, 2 CANCELLED, 3 CONTEXT, 4 ERROR, 5 NEED_IMAGES
   uint32_t prompt_tokens;        // n_prompt
   uint32_t cached_tokens;        // prompt tokens whose KV was reused, not computed
   uint32_t completion_tokens;    // ids sent in TOKENS frames for this request
@@ -161,3 +172,30 @@ loop on the C++ side, written against `frontend_protocol.h` alone: it answers ea
 last 8 prompt ids reversed plus EOS, which checks the header against the Rust side end to end
 (`stop`/`length` reasons, usage counts, streaming) and is a starting point for rank 0's socket
 thread.
+
+## Images (version 2)
+
+An image is a span of prompt positions ([vision.md](vision.md)): for a `width` x `height` image (both
+multiples of 14, the image as the model's preprocessing resized and padded it), `lh * (lw + 1) + 2`
+positions with `lh = ceil(height / 14 / 3)`, `lw = ceil(width / 14 / 3)`, at most 1024. Every position of a
+span carries an id at or above `0x40000000` (an image id) and no other position does; the front-end derives
+them from the image's key, so that two images' spans differ from their first position, and the engine's
+common prefixes (session reuse, forks) stop at the first image that is not the same.
+
+- **Pixels.** `IMAGE` carries an image's pixels, `height` rows of `width` RGB bytes, under a `key` the
+  front-end chose (dsfront: a keyed hash of the pixels and their size). Rank 0 keeps them by key, least
+  recently used out first past `--image-cache-mib` (512 MiB), and evicts only when a `SUBMIT` comes: the
+  `IMAGE`s sent just before a `SUBMIT` are all there for it, whatever their size. dsfront sends an image
+  once per connection, ahead of the first `SUBMIT` whose span of it ends after `prefix_hint`, and the
+  `IMAGE`s and their `SUBMIT` in one write.
+- **Refs.** A `SUBMIT`'s `ImageRef`s name its images in order, spans ascending and apart. Rank 0 takes
+  their pixels from the cache when the `SUBMIT` arrives (the request holds them from then on). A ref whose
+  size is not an image's, spans that overlap or leave the prompt, and an image id outside a span (or a
+  token id inside one) end the request with `ERROR`; so does any image when the engine runs without the
+  vision tower (`features` lacks 1).
+- **`NEED_IMAGES`.** A run that would compute positions of an image the engine holds no pixels of (the
+  cache dropped them, or they were never sent) does nothing: `DONE` with reason 5 and `cached_tokens` the
+  position it would restart from. The front-end sends the `IMAGE`s whose spans end after that position and
+  the same `SUBMIT` again (the same `req_id`; dsfront at most twice). The session is as it was.
+- Images before the restart point need no pixels: their KV is in the session's state already. Only a
+  request whose session lost its state (a restart with a cold store) needs every image again.

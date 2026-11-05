@@ -68,6 +68,13 @@ struct Prefill {
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
+  // images (docs/vision.md): whether the pass in progress has image positions, its rows' ids (the chunk's tok,
+  // or the replay's rtok: the routers' choice of bias), and this rank's rows' rows in the span pool (src, -1:
+  // text), with their pinned staging
+  bool img = false;
+  const int* vtok = nullptr;
+  int *src, *rtok;
+  int32_t *src_h, *rtok_h;
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last
   // encoder chunk (a chunk that does not continue it starts a new run of positions)
