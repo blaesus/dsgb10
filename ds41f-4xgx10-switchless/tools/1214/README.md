@@ -9,7 +9,7 @@ in W/checkpoint. Only start one four-rank service at a time.
    dsgb10_rank and dsfront in B on gx10, x86 dsfront in B on s1ubuntu, and
    dsw_convert, dsw_verify, engram_pack, engram_rowcheck, make_hashmap_stdlib.py,
    vision_cut.py and toc.py in B on spark-b. Copy tokenizer.json to W on s1ubuntu.
-2. Check the source against the checkpoint SHA-256 manifest on spark-b. Save the
+2. Check the source against the checkpoint SHA-256 manifest on spark-b. Include inference/config.json for the hash map. Save the
    51 successful checks for all shards, config, tokenizer and index in W/source.check.
    Put cut.sh in W on spark-b, prepare.sh in W on gx10. From gx10 run
    `bash ~/dsgb10/w1214/prepare.sh`. Check plan, convert, verify, pack and cut.sha256
@@ -36,3 +36,11 @@ in W/checkpoint. Only start one four-rank service at a time.
    for reuse. To detach them after stopping, on each GX10 use
    `fusermount3 -u ~/dsgb10/w1214/remote`. The service is started manually
    after reboot. Do not start the old service while 1214 owns the endpoint.
+
+Before the first service start, run mount-weights.sh on each GX10 and put dsw_load
+from this build in B on each host. From the configuration directory on gx10 run
+`FLEET=$PWD/fleet/1214.conf OWNER=ckpt-1214-crc engine/server/ring.sh bash tools/1214/load-verify.sh`.
+The four load logs in W should report that device copies match their CRCs.
+The initial cache helper tried to read /proc/PID/io on the SFTP child.
+OpenSSH denied access and this interrupted large reads even when a short read
+succeeded. Cache advice now runs every three seconds without process inspection.

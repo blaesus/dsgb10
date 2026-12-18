@@ -14,23 +14,20 @@ root = Path.home() / "dsgb10/w1214"
 rank = {"spark-3e2a": 1, "spark-d1b4": 0}[os.uname().nodename]
 weight = root / f"export{rank}/rank{rank}.dsw"
 server = subprocess.Popen(["/usr/lib/openssh/sftp-server", "-R"])
-last = 0
 try:
     while server.poll() is None:
         try:
-            server.wait(timeout=2)
+            server.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            pass
-        try:
-            stat = Path(f"/proc/{server.pid}/io").read_text()
-            current = int(stat.splitlines()[0].split()[1])
-            if last != current and weight.is_file():
+            # OpenSSH may restrict access to its /proc/PID/io. Cache
+            # advice is best-effort and must never break an SFTP read.
+            try:
                 with weight.open("rb") as f:
                     os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            last = current
-        except FileNotFoundError:
-            pass
+            except OSError:
+                pass
 finally:
     if server.poll() is None:
         server.terminate()
-    sys.exit(server.wait())
+    server.wait()
+sys.exit(server.returncode)
