@@ -1,0 +1,15 @@
+[Unit]
+Description=Flash 1214 TP4 supervisor on gx10
+
+[Service]
+Type=forking
+PIDFile=%h/dsgb10/w1214/service/run/supervisor.pid
+ExecStartPre=%h/dsgb10/w1214/serve1214.sh wait
+ExecStart=%h/dsgb10/w1214/serve1214.sh start
+# Give service.sh's TERM handler time to save sessions and stop every worker.
+KillMode=mixed
+TimeoutStartSec=infinity
+TimeoutStopSec=150
+
+[Install]
+WantedBy=default.target

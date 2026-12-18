@@ -15,32 +15,40 @@ in W/checkpoint. Only start one four-rank service at a time.
    `bash ~/dsgb10/w1214/prepare.sh`. Check plan, convert, verify, pack and cut.sha256
    on spark-b. The GPU conversion runs under ring.sh. The byte checker and
    row checker use the CPU.
-3. Both GX10s lack room on root for a full rank and Engram. Each directly connected
-   Spark supplies its neighbour's startup DSW over its cable. All Engram reads
-   stay on local NVMe. Put sftp-weights.py in B on the Sparks, executable, and
-   mount-weights.sh in B on the GX10s. On each GX10, in B, extract the Ubuntu
-   sshfs package with `apt-get download sshfs && dpkg-deb -x sshfs_*.deb .`.
-   The mount is read-only at both ends and reconnects. Direct I/O on the client
-   alone leaves the supplier's page cache full. The SFTP helper advises away
-   the clean pages of the exported DSW after reads.
-4. Create W/export0 on spark-a and W/export1 on spark-b. Check space first.
-   Run `bash ~/dsgb10/w1214/distribute.sh` on each node from its W copy.
-   Check the destination hashes against cut.sha256. The script checks new
-   copies before renaming them. Run cache1214.py on each node after checksums
-   to release the staging files' page cache. Keep the DSW exports available
-   across stops and lends. The 1214 supervisor restricts cache eviction to
-   the files listed in fleet/1214.conf.
-5. On gx10 run `~/dsgb10/w1214/serve1214.sh start`, then the same with
-   `status` or `stop`. This wrapper mounts the two exports at start,
-   checks files and runs service.sh. A normal stop leaves the read-only mounts
-   for reuse. To detach them after stopping, on each GX10 use
-   `fusermount3 -u ~/dsgb10/w1214/remote`. The service is started manually
-   after reboot. Do not start the old service while 1214 owns the endpoint.
+3. Check NVMe space for each rank (77,719,715,840 bytes for the DSW alone),
+   local Engram and spill. Run `bash ~/dsgb10/w1214/distribute.sh` on spark-b,
+   spark-a, then both GX10s, using this directory's script on each. The initial
+   staging step uses the overlay to reach spark-b from gx10. Rank 0 comes via
+   spark-a's export0 directory. Rank 1 comes directly from spark-b. Each new
+   copy is checked against cut.sha256 before rename.
+4. Migrating a running SSHFS installation requires staging the numbered DSWs
+   first. Verify their hashes against cut.sha256, then stop the service.
+   On each GX10 replace only the old remote link with a link to its local
+   numbered file and run `fusermount3 -u ~/dsgb10/w1214/remote`. Existing
+   export files can remain as backups. The engine reads the numbered files
+   in fleet/1214.conf directly. No SSHFS setup is needed at start.
+5. Install dsw_load in B on each node. On gx10 from the configuration directory
+   run `FLEET=$PWD/fleet/1214.conf OWNER=ckpt-1214-crc engine/server/ring.sh bash tools/1214/load-verify.sh`.
+   Require matching device CRCs on every rank.
 
-Before the first service start, run mount-weights.sh on each GX10 and put dsw_load
-from this build in B on each host. From the configuration directory on gx10 run
-`FLEET=$PWD/fleet/1214.conf OWNER=ckpt-1214-crc engine/server/ring.sh bash tools/1214/load-verify.sh`.
-The four load logs in W should report that device copies match their CRCs.
-The initial cache helper tried to read /proc/PID/io on the SFTP child.
-OpenSSH denied access and this interrupted large reads even when a short read
-succeeded. Cache advice now runs every three seconds without process inspection.
+## Boot and operation
+
+The SSH aliases gx10-b, spark-b and spark-a on gx10 use the tailnet. Bootstrap
+and RDMA still use the ConnectX links. The service does not depend on the
+temporary routed overlay. The user unit waits for /data (the shared lock),
+the workers and s1ubuntu. service.sh handles retries and lending. A failed
+supervisor still needs investigation and a manual start. Use only one
+supervisor on port 8888. With user lingering enabled on gx10, from the
+configuration directory while stopped, run
+
+```bash
+install -m755 tools/1214/serve1214.sh ~/dsgb10/w1214/
+install -Dm644 tools/1214/dsgb10-1214.service ~/.config/systemd/user/dsgb10-1214.service
+systemctl --user daemon-reload
+systemctl --user enable --now dsgb10-1214.service
+~/dsgb10/w1214/serve1214.sh status
+```
+
+Use `systemctl --user stop dsgb10-1214` or `systemctl --user start dsgb10-1214`.
+Disable with `systemctl --user disable --now dsgb10-1214` before switching
+models. For manual operation the same wrapper accepts start, stop and status.
