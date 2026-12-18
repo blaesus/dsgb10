@@ -15,7 +15,9 @@ reflects it. Since 2026-10-18 11:56 production serves
 update with the same architecture, config, tokenizer and tensors and new values in every shard, the Engram tables
 included. Its rank files and Engram shards are cut with the same tools, and dsfront follows its chat encoding with
 `--encoding 1017` ([engine § The front-end against its references](docs/engine.md#the-front-end-against-its-references-2026-10-11)).
-The served name is unchanged.
+For DeepSeek-V4.1-Flash-1214, use `--encoding 1214 --model-name deepseek-v4.1-flash-1214`.
+This preserves template boundaries through tokenization. The tokenizer file is unchanged.
+See [1214 checks](docs/engine.md#1214-chat-encoding).
 Since 2026-10-26 it also reads images (1017's vision tower, run on the ring; inline images in user messages and tool
 results through dsfront): [docs/vision.md](docs/vision.md).
 Since 2026-10-13 the figures to publish are measured on deepseek-ai's official checkpoint,

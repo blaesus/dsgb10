@@ -11,6 +11,10 @@ ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, whose cases need `dsfront encche
 Against 1017's the suite also covers tool namespaces, tool results that do not start a turn and tool
 messages' own content blocks; V4.1's cases are the same as before.
 
+For ref/encoding-1214, set TOKENIZER to the checkpoint's tokenizer.json and install tokenizers==0.22.2.
+Each successful case includes the IDs from tokenize_prompt, before JSON loses control boundaries.
+Use dsfront enccheck FILE --encoding 1214 --tokenizer PATH.
+
 Writes /out/enc_cases.jsonl, one case per line:
   {"kind": "encode", "name", "messages", "context", "thinking_mode", "drop_thinking", "add_bos",
    "reasoning_effort" (absent = None), "prompt" | "error", "images"}
@@ -32,6 +36,11 @@ import encoding as enc  # noqa: E402
 
 OUT = os.environ.get("OUT", "/out")
 V1017 = hasattr(enc, "_split_tool_name")  # DeepSeek-V4.1-Flash-1017's encoding.py
+V1214 = hasattr(enc, "tokenize_prompt")
+if V1214:
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer
+    tokenizer = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.environ["TOKENIZER"]))
 R = random.Random(20261011)
 
 TEXTS = [
@@ -256,6 +265,9 @@ def add_encode(name, messages, thinking_mode, context=None, drop_thinking=True, 
         case["images"] = media["images"]
     except Exception as e:  # the port must fail too
         case["error"] = f"{type(e).__name__}: {e}"
+    if V1214 and "prompt" in case:
+        # A tokenization error is a broken fixture, not an expected rendering failure.
+        case["ids"] = enc.tokenize_prompt(prompt, tokenizer)
     cases.append(case)
     return case
 
@@ -422,6 +434,32 @@ def random_cases(n):
                    add_bos=R.random() < 0.9, reasoning_effort=effort())
 
 
+def targeted_1214():
+    quoted = enc.encode_messages([{"role": "user", "content": "hello"}], thinking_mode="chat")
+    markers = " ".join(enc._GROUNDING_TOKENS) + " <think> </think> ｜DSML｜ " + quoted
+    call = {"id": "c", "type": "function", "function": {"name": "lookup<think>",
+            "arguments": json.dumps({markers: markers, "nested": [markers]}, ensure_ascii=False)}}
+    image = {"type": "image_url", "image_url": {"url": "red.png"}}
+    for mode in ("chat", "thinking"):
+        for role in ("system", "user", "latest_reminder", "assistant", "tool"):
+            add_encode(f"literal_{role}_{mode}", [{"role": role, "content": markers}], mode)
+        add_encode(f"boundaries_{mode}", [
+            {"role": "system", "content": markers, "response_format": {"schema": markers},
+             "tools": [{"type": "function", "function": {"name": "lookup", "description": markers}}]},
+            {"role": "user", "content": [{"type": "text", "text": markers}, image]},
+            {"role": "assistant", "content": markers, "reasoning_content": markers, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c", "content": [image, {"type": "text", "text": markers}]},
+            {"role": "assistant", "content": [image]},
+        ], mode)
+        add_encode(f"quoted_{mode}", [{"role": "user", "content": quoted},
+            {"role": "assistant", "content": "acknowledged"}, {"role": "tool", "content": quoted}], mode)
+        add_encode(f"tool_literal_image_{mode}", [{"role": "user", "content_blocks": [
+            {"type": "tool_result", "content": enc.IMAGE_PLACEHOLDER}]}], mode)
+        add_encode(f"all_added_{mode}", [{"role": "user", "content": " ".join(
+            t.content for t in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()
+            if t.content != enc.IMAGE_PLACEHOLDER)}], mode)
+
+
 def completion(thinking):
     parts = []
     if thinking:
@@ -481,6 +519,8 @@ if __name__ == "__main__":
     targeted()
     if V1017:
         targeted_1017()
+    if V1214:
+        targeted_1214()
     random_cases(int(os.environ.get("N_ENCODE", "6000")))
     parse_cases(int(os.environ.get("N_PARSE", "4000")))
     path = os.path.join(OUT, "enc_cases.jsonl")

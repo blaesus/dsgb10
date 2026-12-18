@@ -323,6 +323,30 @@ impl Tokenizer {
         out
     }
 
+    /// 1214's tokenize_prompt: bypass both added-token tries for literal
+    /// regions. The BPE sees each entire gap, including punctuation adjacent
+    /// to text interpolated by the template.
+    pub fn encode_prompt(&self, prompt: &crate::encoding::Prompt) -> Result<Vec<u32>, String> {
+        let mut cache = Cache::default();
+        let mut out = Vec::with_capacity(prompt.text.len() / 3 + 16);
+        let mut cursor = 0;
+        let mut literal = |text: &str, ids: &mut Vec<u32>| {
+            pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), &mut cache, ids));
+        };
+        for &(a, b) in &prompt.controls {
+            literal(&prompt.text[cursor..a], &mut out);
+            let token = &prompt.text[a..b];
+            let id = [&self.added_raw, &self.added_norm].into_iter()
+                .filter_map(|trie| trie.longest_at(token.as_bytes(), 0))
+                .find_map(|(end, id)| (end == token.len()).then_some(id))
+                .ok_or_else(|| format!("tokenizer does not define control token {token:?}"))?;
+            out.push(id);
+            cursor = b;
+        }
+        literal(&prompt.text[cursor..], &mut out);
+        Ok(out)
+    }
+
     /// Encode with a caller-owned cache, appending to `out`.
     pub fn encode_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
         // Two passes over added tokens, then pre-tokenise and BPE what is left.

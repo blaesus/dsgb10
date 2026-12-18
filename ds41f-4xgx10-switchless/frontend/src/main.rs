@@ -16,8 +16,8 @@ fn usage() -> ! {
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
+                                kept across a turn's tool calls), or 1214 (literal input, explicit controls)
       --thinking                thinking on when a request does not say (default off)
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
@@ -313,7 +313,7 @@ fn tokcheck(args: &[String]) {
 
 /// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{encode_prompt, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -321,6 +321,8 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
+    let tok = (enc == dsfront::encoding::Encoding::V41_1214).then(|| load_tokenizer(args));
+    let mut n_ids = 0;
     let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
@@ -346,9 +348,24 @@ fn enccheck(args: &[String]) {
                 o.add_default_bos_token = c["add_bos"].as_bool().unwrap();
                 o.reasoning_effort = c.get("reasoning_effort");
                 o.encoding = enc;
-                let got = encode_messages(&msgs, &o);
+                let got = encode_prompt(&msgs, &o);
                 match (got, c.get("prompt")) {
                     (Ok((p, imgs)), Some(Value::String(want))) => {
+                        if let Some(tok) = &tok {
+                            n_ids += 1;
+                            match (tok.encode_prompt(&p), c.get("ids")) {
+                                (Ok(ids), Some(w)) => {
+                                    let expected: Vec<u32> = serde_json::from_value(w.clone()).expect("invalid reference IDs");
+                                    if ids != expected {
+                                        let k = ids.iter().zip(&expected).take_while(|(a,b)| a == b).count();
+                                        report(&name, format!("id {k}: want {:?}, got {:?}", expected.get(k), ids.get(k)));
+                                    }
+                                }
+                                (Err(e), _) => report(&name, e),
+                                (_, None) => report(&name, "missing 1214 reference IDs".into()),
+                            }
+                        }
+                        let p = p.text;
                         if &p != want {
                             let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
                             let at = |s: &str| s.chars().skip(k.saturating_sub(20)).take(60).collect::<String>();
@@ -359,7 +376,7 @@ fn enccheck(args: &[String]) {
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
                     (Ok((p, _)), None) => {
-                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.chars().take(80).collect::<String>()))
+                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.text.chars().take(80).collect::<String>()))
                     }
                     _ => {}
                 }
@@ -430,7 +447,7 @@ fn enccheck(args: &[String]) {
         }
     }
     println!(
-        "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
+        "{n_enc} encode cases ({n_ids} ID comparisons), {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
     if bad > 0 {

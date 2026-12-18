@@ -2448,6 +2448,37 @@ production dependencies come from its lockfile (undici 8.9.0).
 The raw data are in rank 0:~/dsgb10/editruns/sd1/{decode,prefill}: sdrun's records, rank 0's and
 dsfront's logs, and sparkDash's own history files.
 
+### 1214 chat encoding
+
+`dsfront serve --encoding 1214` follows the publisher's 8108c1f4 encoding. It uses 1017's tool
+namespaces, effort tiers and turn rules. The renderer records template controls as byte ranges.
+Only those spans go through the added-token table. Text between them goes straight to pretokenization
+and BPE. Assistant text, reasoning and argument keys and values can include the eight grounding
+markers. Tool results and quoted prompts are literal. Real images retain their placeholders.
+The session table still selects the closest conversation by text, but the server retokenizes
+1214 prompts before taking its lock. The engine can reuse only matching IDs. Quoted control
+tokens can otherwise collide with an earlier real turn.
+
+To check against the checkpoint, use Python with pytest and tokenizers 0.22.2. Run from this
+configuration directory with CKPT set to the checkpoint directory.
+
+```bash
+export ENC="$CKPT/encoding" TOKENIZER="$CKPT/tokenizer.json" OUT="$PWD/frontend/target/cases"
+export PYTHONDONTWRITEBYTECODE=1 DSFRONT_TOKENIZER="$TOKENIZER"
+mkdir -p "$OUT"
+(cd frontend && cargo test --locked --release && cargo build --locked --release)
+python3 frontend/tools/publisher_cases.py
+python3 frontend/tools/gen_encoding_cases.py
+for f in publisher enc_cases; do
+  frontend/target/release/dsfront enccheck "$OUT/$f.jsonl" --encoding 1214 --tokenizer "$TOKENIZER"
+done
+```
+
+On x86-64 and aarch64, 2026-12-18, all 24 Rust tests passed. The 47 publisher tests passed on
+x86-64. Replaying their 48 encodes and 3 parses on both builds gave zero mismatches, including
+38 ID arrays. The generated suite gave zero mismatches on 6,323 encodes (5,624 ID arrays)
+and 4,009 parses (2,729 streamed). Golden prompts alone cannot detect a control ID in literal text.
+
 ### Agentic edits through pi's tools (2026-10-12)
 
 `bench.py --modes edit` ([editbench.py](../bench/editbench.py); tasks in

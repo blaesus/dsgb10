@@ -9,7 +9,7 @@
 //! messages and tool results, when the engine has the vision tower; decoded and preprocessed here
 //! (image.rs), each sent to the engine with its span. Audio and video are refused.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_prompt, Prompt, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -40,7 +40,7 @@ pub struct ServerConfig {
     pub max_tokens_cap: u32,
     /// Reasoning effort budget when the request names none.
     pub default_effort: i64,
-    /// The chat encoding: the weights' own encoding.py (V4.1, or 1017's).
+    /// The chat encoding: the weights' own encoding.py (V4.1, 1017 or 1214).
     pub encoding: Encoding,
     pub default_thinking: bool,
     pub default_temperature: f32,
@@ -207,7 +207,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
-    pub prompt: String,
+    pub prompt: Prompt,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -421,7 +421,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (prompt, images) = encode_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     for rec in &images {
         crate::image::check_inline(rec)?;
     }
@@ -691,8 +691,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let text = p.prompt.clone();
         let images = images.clone();
         tokio::task::spawn_blocking(move || {
+            // Equal text can have different control boundaries. Recompute
+            // 1214 IDs before taking the table lock, then let the engine
+            // reuse only the prefix that matches token for token.
+            let ids = (app2.cfg.encoding == Encoding::V41_1214)
+                .then(|| app2.tok.encode_prompt(&text)).transpose()?;
             let mut t = app2.sessions.lock().unwrap();
-            t.plan(&text, &images, &app2.tok, app2.cfg.tokenize_threads)
+            t.plan_rendered(&text, ids, &images, &app2.tok, app2.cfg.tokenize_threads)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
@@ -746,13 +751,13 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let n: usize = plan.images.iter().map(|r| crate::image::span(r.width, r.height)).sum();
         format!("; {} images, {n} positions", plan.images.len())
     };
-    eprintln!("req {req_id} plan: {}{imgs}", plan.describe(p.prompt.len()));
+    eprintln!("req {req_id} plan: {}{imgs}", plan.describe(p.prompt.text.len()));
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
         session_id: plan.session_id,
-        prompt_text: p.prompt.clone(),
+        prompt_text: p.prompt.text.clone(),
         prompt_ids: plan.ids,
         keys,
         rx,
@@ -844,7 +849,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
 /// The request's record, with --dump-dir.
 fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
-        let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
+        let rec = json!({"request": req, "prompt": p.prompt.text, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
             eprintln!("dump: {e}");
         }
@@ -985,10 +990,10 @@ mod tests {
         )
         .unwrap();
         let p = prepare(&cfg(), &req).unwrap();
-        assert!(p.prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100"));
-        assert!(p.prompt.contains("be brief\n\n## Tools"));
-        assert!(p.prompt.contains("{\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}"));
-        assert!(p.prompt.ends_with("<｜User｜>hi<｜Assistant｜><think>"));
+        assert!(p.prompt.text.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100"));
+        assert!(p.prompt.text.contains("be brief\n\n## Tools"));
+        assert!(p.prompt.text.contains("{\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}"));
+        assert!(p.prompt.text.ends_with("<｜User｜>hi<｜Assistant｜><think>"));
         assert_eq!((p.max_tokens, p.tools, p.mode), (32768, true, ThinkingMode::Thinking));
         assert_eq!(p.stops, vec!["x".to_string()]);
     }
