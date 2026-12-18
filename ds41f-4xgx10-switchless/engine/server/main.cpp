@@ -84,6 +84,7 @@
 //     the golden rows i + 2 .. i + 5 (one eager step, a chain's rows), a JSON line each
 //   --head-raw: the vocab head's GEMVs on the bf16 head as loaded, rather than on its exact coding (every
 //     tile's exponents as 4-bit offsets, 3/4 of the bytes: model::Model::code_head; the same bits)
+//   --short-prefill: split the mHC boundary at <=192 rows and use 16x16 router tiles at <=64 local rows
 //   --no-l2pf: no L2 prefetch in the decode step's windows (model::Options::l2pf, kernels/l2pf.cu: while a
 //     collective or the attention leaves DRAM idle, a side stream prefetches the next weights; the same bits)
 //   --setenv NAME=VALUE: set in every rank's environment before anything else (experiments' knobs)
@@ -136,6 +137,8 @@
 #include "server/serve.h"
 #include "model/vision.h"
 #include "weights/loader.h"
+#include "kernels/prefill_attn.h"
+#include "kernels/dsk.h"
 
 namespace {
 
@@ -307,7 +310,7 @@ struct Args {
   bool snap_all = false;
   size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
-  bool head_raw = false, no_l2pf = false;
+  bool head_raw = false, no_l2pf = false, short_prefill = false;
   int spec_drafts = 5;
   float spec_thresh = -1.f;
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
@@ -415,6 +418,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--route-every") a.route_every = std::atoi(val().c_str());
     else if (s == "--chain-every") a.chain_every = std::atoi(val().c_str());
     else if (s == "--head-raw") a.head_raw = true;
+    else if (s == "--short-prefill") a.short_prefill = true;
     else if (s == "--no-l2pf") a.no_l2pf = true;
     else if (s == "--setenv") {
       const std::string v = val();
@@ -647,6 +651,14 @@ int main(int argc, char** argv) {
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
+  if (a.short_prefill) {
+    // Allocate the split boundary scratch once, before capture. Small turns
+    // otherwise give the 384-way router just three CTAs on each rank.
+    dsk::hc_boundary_split(192);
+    dsk::PrefillTuning tune;
+    tune.short_router = true;
+    dsk::prefill_tuning(tune);
+  }
   model::Options mo;
   mo.max_ctx = a.max_ctx;
   mo.n_layers = a.layers;

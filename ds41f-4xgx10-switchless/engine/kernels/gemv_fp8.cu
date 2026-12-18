@@ -172,6 +172,10 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
     else comp8(b, p);
   };
   load_w(ba, p0);
+  // Both buffers hold immutable weights. Issue the second read before
+  // waiting for activations in the normed path (see experiment 8dd693a).
+  constexpr bool pre2 = NORM && !kHi;
+  if (pre2 && p0 + kU < p1) load_w(bb, p0 + kU);
   pdl_launch_dependents();
   pdl_wait();
   if constexpr (NORM) {
@@ -181,11 +185,12 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
     __syncthreads();
   }
   for (int p = p0; p < p1; p += 2 * kU) {
-    if (p + kU < p1) load_w(bb, p + kU);
+    if (!pre2 && p + kU < p1) load_w(bb, p + kU);
     comp(ba, p);
     if (p + kU >= p1) break;
     if (p + 2 * kU < p1) load_w(ba, p + 2 * kU);
     comp(bb, p + kU);
+    if (pre2 && p + 3 * kU < p1) load_w(bb, p + 3 * kU);
   }
 
   // Partial sums per k-slice -> smem [wk][m][row], then a fixed-order sum over the slices.

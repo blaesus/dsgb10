@@ -280,6 +280,10 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   };
 
   load(ba, sa, p0);
+  // Both buffers hold immutable weights. Issue the second read before
+  // waiting for activations in the normed path (see experiment 8dd693a).
+  constexpr bool pre2 = NORM && !kHi && FMT == kBF16;
+  if (pre2 && p0 + KU < p1) load(bb, sb, p0 + KU);
   pdl_launch_dependents();
   pdl_wait();
   if constexpr (kSx) {
@@ -296,11 +300,12 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
     __syncthreads();  // read before the partial sums reuse red
   }
   for (int p = p0; p < p1; p += 2 * KU) {
-    if (p + KU < p1) load(bb, sb, p + KU);
+    if (!pre2 && p + KU < p1) load(bb, sb, p + KU);
     comp(ba, sa, p);
     if (p + KU >= p1) break;
     if (p + 2 * KU < p1) load(ba, sa, p + 2 * KU);
     comp(bb, sb, p + KU);
+    if (pre2 && p + 3 * KU < p1) load(bb, sb, p + 3 * KU);
   }
 
   if constexpr (!CC) {

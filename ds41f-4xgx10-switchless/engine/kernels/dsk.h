@@ -281,6 +281,7 @@ struct PrefillTuning {
   // never split-K, so each output's K chain is the default tiles' (FP8 and wo_a: 1 32x64, 2 32x32; the
   // router gate: 1 32x32, 2 16x16; the shared expert's w1/w3: 32x64 in both)
   int small = 0;
+  bool short_router = false;  // 16x16 tiles only on the short BF16 router GEMM
   int tord = -1;  // tile order: k > 0 one tile of the most-picked experts, then k of the fewest (0: descending; -1: the default)
   int upf = -1;  // up: weights prefetched into L2 this many chunks of 256 k ahead (0: none; -1: the default)
   int dgrp = -1, dring = 3;  // down: column blocks per CTA (0: one, k_moe_down_p; -1: the default), weight steps in flight (3 or 9)

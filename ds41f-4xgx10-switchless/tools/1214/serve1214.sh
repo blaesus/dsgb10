@@ -2,7 +2,7 @@
 # Use on gx10 for every 1214 start, stop and status. The shared lock stays
 # with the lab's development jobs. All service/session paths belong to 1214.
 set -euo pipefail
-cd "$HOME/dsgb10/w1214-src/ds41f-4xgx10-switchless"
+cd "$HOME/dsgb10/w1214opt-src/ds41f-4xgx10-switchless"
 export FLEET="$PWD/fleet/1214.conf"
 case ${1:-} in
   status|stop) exec engine/server/service.sh "$1" ;;
@@ -37,9 +37,9 @@ export DSGB10_PROD=1 DSGB10_ADDR="127.0.0.1 100.73.105.27" DSGB10_PORT=8888
 export DSGB10_FRONT_HOST=andy@100.73.105.27 DSGB10_FRONT_HOST_BIN="$B/dsfront"
 export DSGB10_KEY_FILE="$HOME/dsgb10/front/api-key"
 export DSGB10_FRONT_ARGS="--tokenizer $W/tokenizer.json --encoding 1214 --model-name deepseek-v4.1-flash-1214"
-export DSGB10_ENGINE_ARGS="--max-ctx 262144 --shard1 $W/engram-l1.bin --shard14 $W/engram-l14.bin --vision $W/vision.safetensors"
-export DSGB10_NOTE="DeepSeek-V4.1-Flash-1214 with vision, dsfront on s1ubuntu, ckpt-1214"
-export DSGB10_BIN="$B/dsgb10_rank" DSGB10_FRONT_BIN="$B/dsfront"
+export DSGB10_ENGINE_ARGS="--short-prefill --spec-cost 16,2.5,3 --max-ctx 262144 --shard1 $W/engram-l1.bin --shard14 $W/engram-l14.bin --vision $W/vision.safetensors"
+export DSGB10_NOTE="DeepSeek-V4.1-Flash-1214 with vision, dsfront on s1ubuntu, opt-1214"
+export DSGB10_BIN="$HOME/dsgb10/bin1214opt/rank-release" DSGB10_FRONT_BIN="$B/dsfront"
 export DSGB10_KEEP_GIB=4 DSGB10_YIELD_IDLE_S=120 DSGB10_HOLD_S=900 START_WAIT=600
 export DSGB10_FLEET_CACHE_ONLY=1
 if [[ $1 == wait ]]; then

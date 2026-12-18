@@ -1546,7 +1546,8 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, 
   G16Args a{x, K, M, K, W, nullptr, N, N, y, nullptr, nullptr, nullptr};
   // small-M tiles (the router gate: N = 384 in 12 or 24 CTAs per M tile instead of 3)
   if (g_tune.small == 1 && N % 32 == 0) return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
-  if (g_tune.small == 2 && N % 16 == 0) return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
+  if ((g_tune.small == 2 && N % 16 == 0) || (g_tune.short_router && M <= 64 && N == 384 && K == 5120))
+    return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
   if (N % 128 == 0) launch_gemm16<128, 128, 64, 32, 3, false>(a, st);
   else if (N % 64 == 0) launch_gemm16<128, 64, 64, 32, 3, false>(a, st);
   else launch_gemm16<128, 32, 32, 32, 3, false>(a, st);
