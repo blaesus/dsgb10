@@ -81,6 +81,7 @@ fleet_rank() {
 # (tools/evict_cache.py takes them, and expands their ~/ on the box that runs it)
 fleet_model_files() {
   local e w h
+  if [ "${DSGB10_FLEET_CACHE_ONLY:-0}" = 1 ]; then printf '%s ' --only; fi
   w=$(fleet_rank "$(fleet_get "RANK${1}_WEIGHTS")" "$1") h=$(fleet_rank "$(fleet_get "RANK${1}_HASHMAP")" "$1")
   e=$(fleet_rank "$(fleet_get "RANK${1}_ENGRAM")" "$1")
   [ -z "$w" ] || printf "'%s' " "$w"

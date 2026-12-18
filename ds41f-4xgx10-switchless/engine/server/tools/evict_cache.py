@@ -6,6 +6,7 @@ drops only clean cached pages; the files are untouched. Prints this box's MemFre
 
   python3 evict_cache.py [FILE_OR_GLOB...]   # this project's paths below, and these (run4.sh and
                                              # service.sh pass the fleet file's for the box's rank)
+Pass --only first to limit eviction to the specified files and globs.
 A leading ~/ is this box's home directory."""
 import glob
 import os
@@ -16,6 +17,8 @@ GLOBS = [
     "~/dsv41-4x-ring/engram/*.bin", "/data/models/dsv41-engram/*.bin", "~/dsgb10/engram/*.bin",
     "/data/dsgb10/engram/*.bin", "~/dsgb10/weights/*.dsw", "/data/dsgb10/weights/*.dsw",
 ] + sys.argv[1:]
+if sys.argv[1:2] == ["--only"]:
+    GLOBS = sys.argv[2:]
 
 
 def mem_free_gb():

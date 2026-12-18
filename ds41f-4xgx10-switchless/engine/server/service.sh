@@ -45,6 +45,7 @@
 #                             (docs/engine.md, "Borrowing the ring")
 #   DSGB10_HOLD_S (600)       while the engine is down (lent, or restarting) dsfront holds a request this
 #                             long, then answers 503 with Retry-After
+#   DSGB10_FLEET_CACHE_ONLY=1 evict only this fleet file's weights, hash map and Engram shards
 #   MIN_AVAIL_GIB (100)       a box with less MemAvailable than this after the page-cache eviction fails
 #                             the engine's start (a rank needs ~90 GiB: an OOM can hang a box)
 #   DSGB10_KEEP_GIB (4)       kept sessions (docs/engine.md): an engine stop (stop, restart, a lend)
