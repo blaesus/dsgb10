@@ -1,6 +1,6 @@
 # Flash 1214 on this ring
 
-Use the worktree on gx10 under ~/dsgb10/w1214opt-src on opt-1214. The fleet file fleet/1214.conf puts
+Run from ~/projects/dsgb10/ds41f-4xgx10-switchless on gx10 (or set DSGB10_TREE). The fleet file fleet/1214.conf puts
 the service, spill and model data in ~/dsgb10/w1214 (W). The front end and tools live in
 ~/dsgb10/bin1214 (B). Keep the shared ring lock. Source files stay on spark-b
 in W/checkpoint. Only start one four-rank service at a time.
@@ -82,3 +82,13 @@ systemctl --user enable --now dsgb10-1214.service
 Use `systemctl --user stop dsgb10-1214` or `systemctl --user start dsgb10-1214`.
 Disable with `systemctl --user disable --now dsgb10-1214` before switching
 models. For manual operation the same wrapper accepts start, stop and status.
+
+## Measured results and decommission (2026-12-18 to 2026-12-21)
+
+With local NVMe rank files on all four GB10s and the `opt-1214` binary (`--short-prefill --spec-cost 16,2.5,3`):
+
+- Cold engine startup: **20 s** (down from 201 s over SSHFS).
+- Single-stream greedy decode (512 tokens, thinking off): **79.2 prose / 121.7 code / 105.2 agentic / 146.4 JSON tok/s** (+0.95% geomean vs stock 1214), TTFT **112-129 ms** (-12.3% median), 25.6k cold prefill **9.79k tok/s**.
+- Precision: bit-exact against stock 1214 across 2,223 token records (max logit/logprob delta 0; top-20 IDs and scores identical).
+
+Decommissioned from the live GB10 ring on 2026-12-21 (`dsgb10-1214.service` disabled and removed, per-node `~/dsgb10/w1214` cuts removed to reclaim NVMe space). The raw checkpoint remains archived at `s1ubuntu:/mnt/18T/models/DeepSeek-V4.1-Flash-1214`; follow steps 1-5 above to cut and serve it again.

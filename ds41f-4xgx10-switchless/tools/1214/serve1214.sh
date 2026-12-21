@@ -2,7 +2,11 @@
 # Use on gx10 for every 1214 start, stop and status. The shared lock stays
 # with the lab's development jobs. All service/session paths belong to 1214.
 set -euo pipefail
-cd "$HOME/dsgb10/w1214opt-src/ds41f-4xgx10-switchless"
+TREE="${DSGB10_TREE:-$HOME/projects/dsgb10/ds41f-4xgx10-switchless}"
+if [[ -z "${DSGB10_TREE:-}" && -d "$HOME/dsgb10/w1214opt-src/ds41f-4xgx10-switchless" ]]; then
+    TREE="$HOME/dsgb10/w1214opt-src/ds41f-4xgx10-switchless"
+fi
+cd "$TREE"
 export FLEET="$PWD/fleet/1214.conf"
 case ${1:-} in
   status|stop) exec engine/server/service.sh "$1" ;;
